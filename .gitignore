@@ -1,0 +1,13 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
+
+# Local developer override for patching against sibling ../IronRDP checkout
+/.cargo/config.toml
+
+# Local runtime state / screenshots / test artifacts
+/.rdptab-local/
+/screenshots/

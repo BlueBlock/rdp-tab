@@ -1,0 +1,21 @@
+[package]
+name = "rdptab-gpu"
+description = "wgpu DX12/Metal/Vulkan zero-swizzle dirty-rect Bgra8Unorm renderer and Tab Wall texture pool for RDPTab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+pollster.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

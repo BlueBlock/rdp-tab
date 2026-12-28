@@ -1,0 +1,21 @@
+# Copy this file to `.cargo/config.toml` (gitignored) when iterating on local
+# upstream fixes in a sibling `../IronRDP` checkout.
+#
+# Ensure `../IronRDP` is on your feature branch off `upstream/master`, then run
+# `cargo build` or `cargo test` in `rdp-tab` to test your changes live before
+# opening an upstream PR to `Devolutions/IronRDP`.
+
+# [patch."https://github.com/Devolutions/IronRDP"]
+# ironrdp = { path = "../IronRDP/crates/ironrdp" }
+# ironrdp-client = { path = "../IronRDP/crates/ironrdp-client" }
+# ironrdp-connector = { path = "../IronRDP/crates/ironrdp-connector" }
+# ironrdp-core = { path = "../IronRDP/crates/ironrdp-core" }
+# ironrdp-displaycontrol = { path = "../IronRDP/crates/ironrdp-displaycontrol" }
+# ironrdp-egfx = { path = "../IronRDP/crates/ironrdp-egfx" }
+# ironrdp-egfx-native = { path = "../IronRDP/crates/ironrdp-egfx-native" }
+# ironrdp-pdu = { path = "../IronRDP/crates/ironrdp-pdu" }
+# ironrdp-rdpfile = { path = "../IronRDP/crates/ironrdp-rdpfile" }
+# ironrdp-session = { path = "../IronRDP/crates/ironrdp-session" }
+# ironrdp-sspi-native = { path = "../IronRDP/crates/ironrdp-sspi-native" }
+# ironrdp-tokio = { path = "../IronRDP/crates/ironrdp-tokio" }
+# ironrdp-vmconnect = { path = "../IronRDP/crates/ironrdp-vmconnect" }

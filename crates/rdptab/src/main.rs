@@ -1,0 +1,216 @@
+//! Entrypoint for the `rdptab` CLI and native GPU tabbed RDP client.
+
+mod app;
+mod cli;
+
+use std::process::ExitCode;
+
+use clap::Parser as _;
+use rdptab_core::{HostEntry, ImportedRdp, parse_rdp_bytes, scan_rdp_directory};
+use rdptab_gpu::{GpuProbeResult, probe_gpu};
+use rdptab_platform::{PlatformCapabilities, probe_platform};
+use serde::Serialize;
+
+use crate::app::{GuiLaunchOptions, run_gui};
+use crate::cli::{Cli, Commands};
+
+#[derive(Debug, Serialize)]
+struct DoctorReport {
+    version: &'static str,
+    status: &'static str,
+    platform: PlatformCapabilities,
+    gpu: Option<GpuProbeResult>,
+}
+
+#[derive(Debug, Serialize)]
+struct HostsReport {
+    imported_rdp: Vec<ImportedRdp>,
+    errors: Vec<(String, String)>,
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Commands::Doctor { json }) => run_doctor(json),
+        Some(Commands::Hosts { dirs, json }) => run_hosts(&dirs, json),
+        Some(Commands::Demo { tabs }) => {
+            launch_or_exit(GuiLaunchOptions {
+                initial_hosts: Vec::new(),
+                demo_tabs: tabs.clamp(1, 12),
+            })
+        }
+        Some(Commands::Open { files }) => {
+            let mut hosts = Vec::new();
+            for path in files {
+                match std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| parse_rdp_bytes(&b, Some(path.clone())).map_err(|e| e.to_string()))
+                {
+                    Ok(rdp) => hosts.push(rdp.host),
+                    Err(err) => {
+                        eprintln!("error: failed to import {}: {err}", path.display());
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            launch_or_exit(GuiLaunchOptions {
+                initial_hosts: hosts,
+                demo_tabs: 0,
+            })
+        }
+        Some(Commands::Connect { target }) => {
+            let Some(host) = HostEntry::from_quick_connect(&target) else {
+                eprintln!("error: invalid target `{target}`");
+                return ExitCode::from(2);
+            };
+            launch_or_exit(GuiLaunchOptions {
+                initial_hosts: vec![host],
+                demo_tabs: 0,
+            })
+        }
+        None => launch_or_exit(GuiLaunchOptions::default()),
+    }
+}
+
+fn launch_or_exit(opts: GuiLaunchOptions) -> ExitCode {
+    match run_gui(opts) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_doctor(as_json: bool) -> ExitCode {
+    let platform = probe_platform();
+    let gpu = probe_gpu();
+    let healthy = gpu.as_ref().is_some_and(|g| g.preferred_backend_active)
+        && platform.h264_decoder_available;
+    let status = if healthy {
+        "ok"
+    } else if gpu.is_some() {
+        "degraded"
+    } else {
+        "error"
+    };
+
+    let report = DoctorReport {
+        version: env!("CARGO_PKG_VERSION"),
+        status,
+        platform,
+        gpu,
+    };
+
+    if as_json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(out) => println!("{out}"),
+            Err(err) => {
+                eprintln!("error: failed to serialize doctor JSON: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        println!("RDPTab v{} — Doctor ({})", report.version, report.status);
+        println!(
+            "  OS / Arch:         {} / {} (theme: {:?})",
+            report.platform.os, report.platform.arch, report.platform.system_theme
+        );
+        println!("  Credential Store:  {}", report.platform.credential_store);
+        println!(
+            "  H.264 Decoder:     {} [{}]",
+            report.platform.h264_decoder_backend,
+            if report.platform.h264_decoder_available {
+                "OK"
+            } else {
+                "MISSING"
+            }
+        );
+        println!(
+            "  Native SSPI SSO:   {}",
+            if report.platform.native_sspi_available {
+                "Available"
+            } else {
+                "Not available"
+            }
+        );
+        println!(
+            "  Hyper-V VMConnect: {}",
+            if report.platform.hyperv_vmconnect_supported {
+                "Supported"
+            } else {
+                "Windows only"
+            }
+        );
+        match &report.gpu {
+            Some(g) => println!(
+                "  GPU Backend:       {} — {} ({}, {})",
+                g.backend, g.adapter_name, g.device_type, g.driver
+            ),
+            None => println!("  GPU Backend:       NONE"),
+        }
+    }
+
+    match status {
+        "ok" => ExitCode::SUCCESS,
+        "degraded" => ExitCode::from(1),
+        _ => ExitCode::from(2),
+    }
+}
+
+fn run_hosts(dirs: &[std::path::PathBuf], as_json: bool) -> ExitCode {
+    let mut imported_rdp = Vec::new();
+    let mut errors = Vec::new();
+
+    for dir in dirs {
+        match scan_rdp_directory(dir) {
+            Ok(scan) => {
+                imported_rdp.extend(scan.imported);
+                for (p, msg) in scan.errors {
+                    errors.push((p.display().to_string(), msg));
+                }
+            }
+            Err(err) => errors.push((dir.display().to_string(), err.to_string())),
+        }
+    }
+
+    let report = HostsReport {
+        imported_rdp,
+        errors,
+    };
+
+    if as_json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(out) => println!("{out}"),
+            Err(err) => {
+                eprintln!("error: failed to serialize hosts JSON: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else if report.imported_rdp.is_empty() {
+        println!("No .rdp hosts discovered (pass --dir <folder> to scan .rdp files).");
+    } else {
+        for item in &report.imported_rdp {
+            println!(
+                "{:<28} {:<32} signed={}",
+                item.host.name,
+                item.host.endpoint(),
+                item.is_signed
+            );
+        }
+    }
+
+    if report.errors.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}

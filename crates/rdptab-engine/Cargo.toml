@@ -1,0 +1,17 @@
+[package]
+name = "rdptab-engine"
+description = "Async multi-session RDP supervisor, active-tab clipboard/audio arbiter, and dirty-rect update pipeline for RDPTab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rdptab-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
