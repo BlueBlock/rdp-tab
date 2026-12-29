@@ -6,15 +6,17 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use egui::{Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Margin, Rect, RichText, Sense, Vec2};
 use egui_wgpu::Renderer as EguiWgpuRenderer;
 use egui_wgpu::ScreenDescriptor;
 use egui_winit::State as EguiWinitState;
 use rdptab_core::{
-    AuthMode, ChordAction, HostEntry, HostLibrary, ScaleMode, TabId, TabModel, TabStatus,
-    TabWorkspace, TransportKind, TrustStore,
+    AuthMode, ChordAction, HostEntry, HostLibrary, ScaleMode, SwitcherCandidate, SwitcherItemKind,
+    TabId, TabModel, TabStatus, TabWorkspace, TransportKind, TrustStore,
 };
 use rdptab_engine::{
     AutoReconnectResponder, InputOp, PointerBitmap, RemotePointer, SessionConnectConfig,
@@ -24,8 +26,8 @@ use rdptab_engine::{
 use rdptab_gpu::{DesktopBlitCallback, DesktopGpuResources, preferred_backends};
 use rdptab_platform::{
     CredentialError, CredentialStore, SecretCredential, SystemTheme, apply_native_window_chrome,
-    default_username_hint, detect_system_theme, keyboard_layout, known_certs_path,
-    local_computer_name, native_credential_store,
+    default_username_hint, detect_system_theme, hosts_library_path, keyboard_layout,
+    known_certs_path, local_computer_name, native_credential_store,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -38,10 +40,18 @@ use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::{Cursor, CursorIcon, CustomCursor, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::dialogs::{AuthDialogOutcome, AuthDialogState, TlsDialogState};
+use crate::fullscreen_bar::{
+    FullscreenBarActions, FullscreenMiniBarState, render_fullscreen_mini_bar,
+};
+use crate::host_dialog::{HostEditorDialogState, HostEditorOutcome};
 use crate::keymap::{
     LocalModifierTracker, compute_viewport_draw_rect, keyboard_ops, map_local_chord_key,
     modifier_ops, mouse_button_op, wheel_ops, window_pos_to_remote,
 };
+use crate::sidebar::{SidebarActions, SidebarState, render_sidebar};
+use crate::switcher_ui::{QuickSwitcherAction, QuickSwitcherState};
+use crate::tab_wall::{TabWallActions, TabWallState, TabWallTileMeta, render_tab_wall};
+use crate::watcher::{RdpFolderWatcher, RdpWatchSnapshot};
 
 /// Startup options passed from the CLI to the GUI shell.
 #[derive(Debug, Clone, Default)]
@@ -56,6 +66,38 @@ pub struct GuiLaunchOptions {
 /// session emits frames, cursor updates, TLS prompts, or status transitions.
 #[derive(Debug, Clone, Copy)]
 struct UiWake;
+
+/// Maximum session events drained per pass before yielding back to the OS event loop.
+const MAX_EVENTS_PER_DRAIN: usize = 256;
+
+/// Flush staged `wgpu::Queue::write_texture` writes once this many dirty-rect uploads
+/// accumulate without a swapchain present (for example while minimized or occluded).
+const UNFLUSHED_UPLOAD_FLUSH_THRESHOLD: u32 = 16;
+
+/// Lock-free wake coalescer paired with clear-before-drain (`SeqCst`) so high-FPS
+/// multi-tab streams do not flood the OS event loop while never losing a wake.
+#[derive(Debug, Default)]
+struct WakeCoalescer {
+    pending: AtomicBool,
+}
+
+impl WakeCoalescer {
+    /// Marks a wake pending; returns `true` only on the `false -> true` transition.
+    fn request_wake(&self) -> bool {
+        !self.pending.swap(true, Ordering::SeqCst)
+    }
+
+    /// Clears the pending flag immediately before draining `event_rx`.
+    fn begin_drain(&self) {
+        self.pending.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DrainOutcome {
+    processed: usize,
+    hit_limit: bool,
+}
 
 /// Runs the native GPU `RDPTab` GUI event loop.
 pub fn run_gui(options: GuiLaunchOptions) -> Result<(), String> {
@@ -262,6 +304,7 @@ impl Default for TabRuntime {
 
 struct RdpTabApp {
     runtime: tokio::runtime::Runtime,
+    wake_coalescer: Arc<WakeCoalescer>,
     wake_cb: Arc<dyn Fn() + Send + Sync>,
     options: GuiLaunchOptions,
     window: Option<Arc<Window>>,
@@ -271,12 +314,15 @@ struct RdpTabApp {
     system_theme: SystemTheme,
     workspace: TabWorkspace,
     library: HostLibrary,
+    library_path: Option<PathBuf>,
+    library_corrupt_backup_pending: bool,
+    rdp_watcher: RdpFolderWatcher,
+    rdp_snapshot: RdpWatchSnapshot,
     cred_store: Box<dyn CredentialStore>,
     trust_store: Arc<Mutex<TrustStore>>,
     trust_store_path: Option<PathBuf>,
     sidebar_open: bool,
-    quick_connect_input: String,
-    search_input: String,
+    sidebar_state: SidebarState,
     modifiers: ModifiersState,
     physical_mods: LocalModifierTracker,
     event_tx: mpsc::Sender<SessionEvent>,
@@ -285,9 +331,14 @@ struct RdpTabApp {
     auth_dialog: Option<AuthDialogState>,
     tls_dialog: Option<TlsDialogState>,
     tls_queue: VecDeque<TlsDialogState>,
+    host_dialog: Option<HostEditorDialogState>,
+    quick_switcher: Option<QuickSwitcherState>,
+    tab_wall_state: TabWallState,
+    fullscreen_bar: FullscreenMiniBarState,
     active_draw_rect: Option<Rect>,
     active_avail_rect: Option<Rect>,
     pointer_state: PointerFocusState,
+    unflushed_frame_uploads: u32,
     demo_counter: u32,
 }
 
@@ -302,10 +353,22 @@ impl RdpTabApp {
         let egui_ctx = egui::Context::default();
         apply_egui_theme(&egui_ctx, system_theme);
 
-        let mut library = HostLibrary::default();
-        for h in &options.initial_hosts {
-            library.hosts.push(h.clone());
-        }
+        let library_path = hosts_library_path();
+        let mut sidebar_state = SidebarState::default();
+        let mut library_corrupt_backup_pending = false;
+        let library = match library_path.as_deref() {
+            Some(path) => match HostLibrary::load_from_file(path) {
+                Ok(lib) => lib,
+                Err(err) => {
+                    warn!(%err, path = %path.display(), "Failed to load hosts.toml; starting with empty library");
+                    library_corrupt_backup_pending = path.exists();
+                    sidebar_state.library_error_banner =
+                        Some(format!("Could not parse hosts.toml (original will be backed up before saving): {err}"));
+                    HostLibrary::default()
+                }
+            },
+            None => HostLibrary::default(),
+        };
 
         let trust_store_path = known_certs_path();
         let trust_store = trust_store_path
@@ -317,12 +380,22 @@ impl RdpTabApp {
                 })
             });
 
+        let wake_coalescer = Arc::new(WakeCoalescer::default());
+        let wake_coalescer_cb = Arc::clone(&wake_coalescer);
         let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = proxy.send_event(UiWake);
+            if wake_coalescer_cb.request_wake() {
+                let _ = proxy.send_event(UiWake);
+            }
         });
+        let rdp_watcher = RdpFolderWatcher::spawn(
+            runtime.handle(),
+            library.rdp_watch_dirs.clone(),
+            Arc::clone(&wake_cb),
+        );
 
         Self {
             runtime,
+            wake_coalescer,
             wake_cb,
             options,
             window: None,
@@ -332,12 +405,15 @@ impl RdpTabApp {
             system_theme,
             workspace: TabWorkspace::new(),
             library,
+            library_path,
+            library_corrupt_backup_pending,
+            rdp_watcher,
+            rdp_snapshot: RdpWatchSnapshot::default(),
             cred_store: native_credential_store(),
             trust_store: Arc::new(Mutex::new(trust_store)),
             trust_store_path,
             sidebar_open: true,
-            quick_connect_input: String::new(),
-            search_input: String::new(),
+            sidebar_state,
             modifiers: ModifiersState::empty(),
             physical_mods: LocalModifierTracker::default(),
             event_tx,
@@ -346,15 +422,195 @@ impl RdpTabApp {
             auth_dialog: None,
             tls_dialog: None,
             tls_queue: VecDeque::new(),
+            host_dialog: None,
+            quick_switcher: None,
+            tab_wall_state: TabWallState::default(),
+            fullscreen_bar: FullscreenMiniBarState::default(),
             active_draw_rect: None,
             active_avail_rect: None,
             pointer_state: PointerFocusState::default(),
+            unflushed_frame_uploads: 0,
             demo_counter: 1,
         }
     }
 
     fn has_modal_open(&self) -> bool {
-        self.auth_dialog.is_some() || self.tls_dialog.is_some()
+        self.auth_dialog.is_some()
+            || self.tls_dialog.is_some()
+            || self.host_dialog.is_some()
+            || self.quick_switcher.is_some()
+    }
+
+    fn owner_hwnd(&self) -> Option<isize> {
+        let win = self.window.as_ref()?;
+        let handle = win.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    fn persist_library(&mut self) {
+        let Some(path) = self.library_path.as_deref() else {
+            self.sidebar_state.library_error_banner =
+                Some("Unable to resolve per-user hosts.toml config directory.".to_owned());
+            return;
+        };
+        if self.library_corrupt_backup_pending && path.exists() {
+            let backup_path = path.with_file_name("hosts.toml.corrupt.bak");
+            if let Err(err) = std::fs::copy(path, &backup_path) {
+                warn!(%err, backup = %backup_path.display(), "Failed to back up corrupt hosts.toml before overwrite");
+            } else {
+                self.library_corrupt_backup_pending = false;
+            }
+        }
+        match self.library.save_to_file_atomic(path) {
+            Ok(()) => {
+                self.sidebar_state.library_error_banner = None;
+            }
+            Err(err) => {
+                warn!(%err, path = %path.display(), "Failed to persist hosts.toml");
+                self.sidebar_state.library_error_banner =
+                    Some(format!("Failed to save hosts.toml: {err}"));
+            }
+        }
+    }
+
+    fn set_fullscreen(&mut self, enable: bool) {
+        let target = enable && !self.workspace.tabs().is_empty();
+        if self.workspace.fullscreen == target {
+            return;
+        }
+        self.release_active_tab_inputs();
+        self.workspace.fullscreen = target;
+        if let Some(win) = &self.window {
+            win.set_fullscreen(target.then_some(Fullscreen::Borderless(None)));
+        }
+        if target {
+            self.fullscreen_bar.on_enter_fullscreen(Instant::now());
+        } else {
+            self.fullscreen_bar.on_exit_fullscreen();
+        }
+        if let Some(active_id) = self.workspace.active_tab_id()
+            && let Some(rt) = self.tab_runtimes.get_mut(&active_id)
+        {
+            rt.last_requested_resize = None;
+        }
+    }
+
+    fn set_tab_wall(&mut self, open: bool) {
+        let target = open && !self.workspace.tabs().is_empty();
+        if target {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            let active_idx = self
+                .workspace
+                .active_tab_id()
+                .and_then(|id| self.workspace.tab_index(id));
+            self.tab_wall_state
+                .sync_to_active(active_idx, self.workspace.tabs().len());
+        }
+        self.workspace.tab_wall_open = target;
+    }
+
+    fn open_quick_switcher(&mut self) {
+        self.release_active_tab_inputs();
+        self.restore_local_cursor();
+        self.pointer_state.desktop_focused = false;
+        self.quick_switcher = Some(QuickSwitcherState::open());
+    }
+
+    fn build_switcher_candidates(&self) -> Vec<SwitcherCandidate> {
+        let mut candidates = Vec::new();
+        self.push_open_tab_candidates(&mut candidates);
+        self.push_saved_host_candidates(&mut candidates);
+        self.push_imported_rdp_candidates(&mut candidates);
+        candidates
+    }
+
+    fn push_open_tab_candidates(&self, candidates: &mut Vec<SwitcherCandidate>) {
+        let active_id = self.workspace.active_tab_id();
+        for tab in self.workspace.tabs() {
+            let (status_label, is_live) = match &tab.status {
+                TabStatus::Live { width, height, .. } => (format!("Live {width}×{height}"), true),
+                TabStatus::Connecting => ("Connecting".to_owned(), false),
+                TabStatus::AwaitingCredentials => ("Sign-in".to_owned(), false),
+                TabStatus::AwaitingTlsTrust => ("Verify TLS".to_owned(), false),
+                TabStatus::Reconnecting { attempt } => (format!("Reconnecting #{attempt}"), false),
+                TabStatus::Disconnected { .. } => ("Disconnected".to_owned(), false),
+                TabStatus::Failed { .. } => ("Failed".to_owned(), false),
+            };
+            let mut subtitle_parts = vec![tab.host.endpoint()];
+            if !tab.host.folder.is_empty() {
+                subtitle_parts.push(tab.host.folder.clone());
+            }
+            candidates.push(SwitcherCandidate {
+                kind: SwitcherItemKind::OpenTab {
+                    tab_id: tab.id,
+                    status_label,
+                    is_live,
+                    is_active: active_id == Some(tab.id),
+                },
+                title: tab.host.name.clone(),
+                subtitle: subtitle_parts.join(" · "),
+                search_fields: host_search_fields(&tab.host),
+                host: Some(tab.host.clone()),
+            });
+        }
+    }
+
+    fn push_saved_host_candidates(&self, candidates: &mut Vec<SwitcherCandidate>) {
+        for host in &self.library.hosts {
+            let mut subtitle_parts = vec![host.endpoint()];
+            if !host.folder.is_empty() {
+                subtitle_parts.push(host.folder.clone());
+            }
+            if !host.tags.is_empty() {
+                subtitle_parts.push(
+                    host.tags
+                        .iter()
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+            candidates.push(SwitcherCandidate {
+                kind: SwitcherItemKind::SavedHost {
+                    host_id: host.id.clone(),
+                },
+                title: host.name.clone(),
+                subtitle: subtitle_parts.join(" · "),
+                search_fields: host_search_fields(host),
+                host: Some(host.clone()),
+            });
+        }
+    }
+
+    fn push_imported_rdp_candidates(&self, candidates: &mut Vec<SwitcherCandidate>) {
+        for (root, rdp) in self.rdp_snapshot.all_imported() {
+            let root_name = root.file_name().and_then(|n| n.to_str()).unwrap_or("rdp");
+            let mut subtitle_parts = vec![rdp.host.endpoint(), root_name.to_owned()];
+            if !rdp.host.folder.is_empty() {
+                subtitle_parts.push(rdp.host.folder.clone());
+            }
+            let mut search_fields = host_search_fields(&rdp.host);
+            search_fields.push(root_name.to_owned());
+            search_fields.push("rdp".to_owned());
+            if let Some(path) = &rdp.source_path {
+                search_fields.push(path.to_string_lossy().into_owned());
+            }
+            candidates.push(SwitcherCandidate {
+                kind: SwitcherItemKind::ImportedRdp {
+                    source_path: rdp.source_path.clone().unwrap_or_default(),
+                    is_signed: rdp.is_signed,
+                },
+                title: rdp.host.name.clone(),
+                subtitle: subtitle_parts.join(" · "),
+                search_fields,
+                host: Some(rdp.host.clone()),
+            });
+        }
     }
 
     const fn os_store_supported() -> bool {
@@ -563,6 +819,9 @@ impl RdpTabApp {
             trust_store: Arc::clone(&self.trust_store),
             trust_store_path: self.trust_store_path.clone(),
             wake_ui: Some(Arc::clone(&self.wake_cb)),
+            // Clipboard remains safely disabled until Slice 4 injects a main-thread STA
+            // active-tab clipboard arbiter (avoiding non-STA `WinClipboard` on worker threads).
+            cliprdr_backend_factory: None,
         };
 
         if let Some(tab) = self.workspace.tab_mut(tab_id) {
@@ -570,7 +829,7 @@ impl RdpTabApp {
             tab.via_gateway = host.gateway.is_some();
         }
 
-        match spawn_live_session(self.runtime.handle(), tab_id, &connect, self.event_tx.clone()) {
+        match spawn_live_session(self.runtime.handle(), tab_id, connect, self.event_tx.clone()) {
             Ok(handle) => {
                 let rt = self.tab_runtimes.entry(tab_id).or_default();
                 rt.handle = Some(handle);
@@ -607,7 +866,18 @@ impl RdpTabApp {
         }
         self.tls_queue.retain(|d| d.tab_id != id);
 
+        let was_fullscreen = self.workspace.fullscreen;
         self.workspace.close_tab(id);
+        if was_fullscreen && !self.workspace.fullscreen {
+            if let Some(win) = &self.window {
+                win.set_fullscreen(None);
+            }
+            self.fullscreen_bar.on_exit_fullscreen();
+        }
+        if self.workspace.tabs().is_empty() {
+            self.workspace.tab_wall_open = false;
+        }
+        self.tab_wall_state.clamp(self.workspace.tabs().len());
         if let Some(gpu) = self.gpu.as_mut()
             && let Some(res) = gpu
                 .egui_renderer
@@ -620,9 +890,12 @@ impl RdpTabApp {
     }
 
     fn shutdown_all_sessions(&mut self) {
+        self.rdp_watcher.shutdown();
         self.tls_dialog = None;
         self.tls_queue.clear();
         self.auth_dialog = None;
+        self.host_dialog = None;
+        self.quick_switcher = None;
         for (_, mut rt) in self.tab_runtimes.drain() {
             rt.pending_reconnect = None;
             if let Some(handle) = rt.handle.take() {
@@ -637,19 +910,48 @@ impl RdpTabApp {
         }
     }
 
-    fn drain_session_events(&mut self) {
+    fn drain_session_events(&mut self) -> DrainOutcome {
+        self.wake_coalescer.begin_drain();
         let mut processed = 0usize;
-        while processed < 64 {
+        if let Some(snapshot) = self.rdp_watcher.poll_latest() {
+            self.rdp_snapshot = snapshot;
+            processed += 1;
+        }
+        while processed < MAX_EVENTS_PER_DRAIN {
             let Ok(ev) = self.event_rx.try_recv() else {
                 break;
             };
             processed += 1;
             self.handle_session_event(ev);
         }
+        let hit_limit = processed == MAX_EVENTS_PER_DRAIN;
+        if hit_limit {
+            (self.wake_cb)();
+        }
+        DrainOutcome {
+            processed,
+            hit_limit,
+        }
+    }
+
+    fn flush_pending_gpu_uploads(&mut self) {
+        if self.unflushed_frame_uploads == 0 {
+            return;
+        }
+        if let Some(gpu) = self.gpu.as_ref() {
+            gpu.queue.submit(std::iter::empty());
+            self.unflushed_frame_uploads = 0;
+        }
     }
 
     #[allow(clippy::too_many_lines)]
     fn handle_session_event(&mut self, ev: SessionEvent) {
+        // Drop late in-flight events from closed tabs immediately so we never re-allocate
+        // a leaked GPU texture or present a stale TLS/reconnect prompt.
+        if !self.tab_runtimes.contains_key(&ev.tab_id()) {
+            return;
+        }
+
         match ev {
             SessionEvent::AuthInfo {
                 tab_id,
@@ -709,8 +1011,7 @@ impl RdpTabApp {
                         .callback_resources
                         .get_mut::<DesktopGpuResources>()
                     && let (Some(rw), Some(rh)) = (update.region.width(), update.region.height())
-                {
-                    res.upload_dirty_rect(
+                    && res.upload_dirty_rect(
                         &gpu.device,
                         &gpu.queue,
                         tab_id.0,
@@ -721,7 +1022,10 @@ impl RdpTabApp {
                         u32::from(rw),
                         u32::from(rh),
                         &update.pixels,
-                    );
+                    )
+                {
+                    self.unflushed_frame_uploads =
+                        self.unflushed_frame_uploads.saturating_add(1);
                 }
             }
             SessionEvent::Pointer { tab_id, pointer } => {
@@ -733,6 +1037,8 @@ impl RdpTabApp {
             }
             SessionEvent::PointerPosition { tab_id, x, y } => {
                 if self.workspace.active_tab_id() == Some(tab_id)
+                    && self.pointer_state.desktop_focused
+                    && self.pointer_state.cursor_over_desktop
                     && !self.workspace.tab_wall_open
                     && !self.has_modal_open()
                     && let (Some(win), Some(draw_rect), Some(rt)) = (
@@ -740,6 +1046,8 @@ impl RdpTabApp {
                         self.active_draw_rect,
                         self.tab_runtimes.get(&tab_id),
                     )
+                    && win.has_focus()
+                    && !win.is_minimized().unwrap_or(false)
                 {
                     let rw = f64::from(rt.remote_size.0.max(1));
                     let rh = f64::from(rt.remote_size.1.max(1));
@@ -882,19 +1190,30 @@ impl RdpTabApp {
     }
 
     fn handle_chord(&mut self, action: ChordAction) {
+        // Always release any in-flight local modifiers (e.g. Ctrl+Alt) on the active remote
+        // session before executing a local chord so modifier keys never stick remotely.
+        self.release_active_tab_inputs();
         match action {
             ChordAction::ToggleKeyboardGrab => {
                 self.workspace.keyboard_grabbed = !self.workspace.keyboard_grabbed;
             }
             ChordAction::PreviousTab => {
-                self.release_active_tab_inputs();
                 self.workspace.cycle_tab(-1);
                 self.pointer_state.cursor_applied_remote = false;
+                if let Some(id) = self.workspace.active_tab_id()
+                    && let Some(rt) = self.tab_runtimes.get_mut(&id)
+                {
+                    rt.cursor_dirty = true;
+                }
             }
             ChordAction::NextTab => {
-                self.release_active_tab_inputs();
                 self.workspace.cycle_tab(1);
                 self.pointer_state.cursor_applied_remote = false;
+                if let Some(id) = self.workspace.active_tab_id()
+                    && let Some(rt) = self.tab_runtimes.get_mut(&id)
+                {
+                    rt.cursor_dirty = true;
+                }
             }
             ChordAction::SelectTabIndex(idx) => {
                 if let Some(tab) = self.workspace.tabs().get(idx) {
@@ -903,24 +1222,13 @@ impl RdpTabApp {
                 }
             }
             ChordAction::ToggleTabWall => {
-                self.release_active_tab_inputs();
-                self.workspace.tab_wall_open = !self.workspace.tab_wall_open;
-                self.restore_local_cursor();
+                self.set_tab_wall(!self.workspace.tab_wall_open);
             }
             ChordAction::ToggleFullscreen => {
-                self.workspace.fullscreen = !self.workspace.fullscreen;
-                if let Some(win) = &self.window {
-                    win.set_fullscreen(
-                        self.workspace
-                            .fullscreen
-                            .then_some(Fullscreen::Borderless(None)),
-                    );
-                }
+                self.set_fullscreen(!self.workspace.fullscreen);
             }
             ChordAction::OpenQuickSwitcher => {
-                self.release_active_tab_inputs();
-                self.pointer_state.desktop_focused = false;
-                self.sidebar_open = true;
+                self.open_quick_switcher();
             }
         }
     }
@@ -1061,18 +1369,192 @@ impl RdpTabApp {
         }
     }
 
-    fn apply_ui_actions(&mut self, actions: UiFrameActions) {
+    fn apply_host_dialog_outcome(&mut self, outcome: HostEditorOutcome) {
+        self.host_dialog = None;
+        match outcome {
+            HostEditorOutcome::Save(entry) => {
+                self.library.upsert_host(*entry);
+                self.persist_library();
+            }
+            HostEditorOutcome::Delete { host_id } => {
+                if self.library.remove_host(&host_id).is_some() {
+                    self.persist_library();
+                }
+            }
+            HostEditorOutcome::Cancel => {}
+        }
+    }
+
+    fn apply_quick_switcher_action(&mut self, action: QuickSwitcherAction) {
+        self.quick_switcher = None;
+        match action {
+            QuickSwitcherAction::ActivateTab(id) => self.switch_active_tab(id),
+            QuickSwitcherAction::ConnectHost(host) => self.open_live_tab(*host),
+            QuickSwitcherAction::Close => {}
+        }
+    }
+
+    fn apply_sidebar_actions(&mut self, sidebar: SidebarActions) -> bool {
+        let mut needs_redraw = false;
+        if let Some(host) = sidebar.connect_host {
+            self.open_live_tab(host);
+            needs_redraw = true;
+        }
+        if let Some(req) = sidebar.open_add_host {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            let folders = self.library.all_folders();
+            let prefill = match req {
+                crate::sidebar::AddHostRequest::Blank => None,
+                crate::sidebar::AddHostRequest::Prefilled(entry) => Some(entry),
+            };
+            self.host_dialog = Some(HostEditorDialogState::new_add(prefill.as_deref(), folders));
+            needs_redraw = true;
+        }
+        if let Some(host_id) = sidebar.open_edit_host
+            && let Some(entry) = self.library.host_by_id(&host_id).cloned()
+        {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            let folders = self.library.all_folders();
+            self.host_dialog = Some(HostEditorDialogState::new_edit(&entry, folders));
+            needs_redraw = true;
+        }
+        if let Some(dir) = sidebar.add_watch_dir {
+            if self.library.add_watch_dir(&dir) {
+                self.persist_library();
+                self.rdp_watcher
+                    .set_dirs(self.library.rdp_watch_dirs.clone());
+            } else {
+                self.rdp_watcher.request_refresh();
+            }
+            needs_redraw = true;
+        }
+        if let Some(dir) = sidebar.remove_watch_dir
+            && self.library.remove_watch_dir(&dir)
+        {
+            self.persist_library();
+            self.rdp_watcher
+                .set_dirs(self.library.rdp_watch_dirs.clone());
+            needs_redraw = true;
+        }
+        if sidebar.refresh_watch_dirs {
+            self.rdp_watcher.request_refresh();
+            needs_redraw = true;
+        }
+        if sidebar.open_quick_switcher {
+            self.open_quick_switcher();
+            needs_redraw = true;
+        }
+        needs_redraw
+    }
+
+    fn apply_tab_wall_actions(&mut self, wall: TabWallActions) -> bool {
+        let mut needs_redraw = false;
+        if let Some(id) = wall.activate_tab {
+            self.switch_active_tab(id);
+            needs_redraw = true;
+        }
+        if let Some(id) = wall.close_tab {
+            self.close_tab(id);
+            needs_redraw = true;
+        }
+        if let Some((tab_id, force_prompt)) = wall.reconnect_tab
+            && let Some(host) = self.workspace.tab(tab_id).map(|t| t.host.clone())
+        {
+            self.initiate_live_connect(tab_id, host, force_prompt, None);
+            needs_redraw = true;
+        }
+        if wall.open_demo {
+            self.open_demo_tab(None);
+            needs_redraw = true;
+        }
+        if wall.open_quick_switcher {
+            self.open_quick_switcher();
+            needs_redraw = true;
+        }
+        if wall.exit_wall {
+            self.set_tab_wall(false);
+            needs_redraw = true;
+        }
+        needs_redraw
+    }
+
+    fn apply_fullscreen_bar_actions(&mut self, fs: FullscreenBarActions) -> bool {
+        let mut needs_redraw = false;
+        if let Some(id) = fs.activate_tab {
+            self.switch_active_tab(id);
+            needs_redraw = true;
+        }
+        if let Some(delta) = fs.cycle_tab {
+            self.release_active_tab_inputs();
+            self.workspace.cycle_tab(delta);
+            self.pointer_state.cursor_applied_remote = false;
+            if let Some(id) = self.workspace.active_tab_id()
+                && let Some(rt) = self.tab_runtimes.get_mut(&id)
+            {
+                rt.cursor_dirty = true;
+            }
+            needs_redraw = true;
+        }
+        if fs.toggle_tab_wall {
+            self.set_tab_wall(!self.workspace.tab_wall_open);
+            needs_redraw = true;
+        }
+        if fs.open_quick_switcher {
+            self.open_quick_switcher();
+            needs_redraw = true;
+        }
+        if let Some(tab_id) = fs.send_ctrl_alt_del
+            && let Some(rt) = self.tab_runtimes.get(&tab_id)
+            && let Some(handle) = &rt.handle
+        {
+            let _ = handle.send_ctrl_alt_del();
+            needs_redraw = true;
+        }
+        if fs.toggle_keyboard_grab {
+            self.release_active_tab_inputs();
+            self.workspace.keyboard_grabbed = !self.workspace.keyboard_grabbed;
+            needs_redraw = true;
+        }
+        if fs.exit_fullscreen {
+            self.set_fullscreen(false);
+            needs_redraw = true;
+        }
+        if fs.toggle_pin {
+            self.fullscreen_bar.toggle_pin(Instant::now());
+            needs_redraw = true;
+        }
+        needs_redraw
+    }
+
+    fn apply_ui_actions(&mut self, actions: UiFrameActions) -> bool {
+        let mut needs_redraw = false;
         if let Some(id) = actions.activate_tab {
             self.switch_active_tab(id);
+            needs_redraw = true;
         }
         if let Some(id) = actions.close_tab {
             self.close_tab(id);
+            needs_redraw = true;
         }
         if actions.open_demo {
             self.open_demo_tab(None);
+            needs_redraw = true;
         }
-        if let Some(host) = actions.connect_host {
-            self.open_live_tab(host);
+        if actions.toggle_tab_wall {
+            self.set_tab_wall(!self.workspace.tab_wall_open);
+            needs_redraw = true;
+        }
+        if actions.toggle_fullscreen {
+            self.set_fullscreen(!self.workspace.fullscreen);
+            needs_redraw = true;
+        }
+        if actions.open_quick_switcher {
+            self.open_quick_switcher();
+            needs_redraw = true;
         }
         if let Some((tab_id, mode)) = actions.set_scale_mode
             && let Some(tab) = self.workspace.tab_mut(tab_id)
@@ -1081,21 +1563,25 @@ impl RdpTabApp {
             if let Some(rt) = self.tab_runtimes.get_mut(&tab_id) {
                 rt.last_requested_resize = None;
             }
+            needs_redraw = true;
         }
         if let Some(tab_id) = actions.send_ctrl_alt_del
             && let Some(rt) = self.tab_runtimes.get(&tab_id)
             && let Some(handle) = &rt.handle
         {
             let _ = handle.send_ctrl_alt_del();
+            needs_redraw = true;
         }
         if let Some((tab_id, force_prompt)) = actions.reconnect_tab
             && let Some(host) = self.workspace.tab(tab_id).map(|t| t.host.clone())
         {
             self.initiate_live_connect(tab_id, host, force_prompt, None);
+            needs_redraw = true;
         }
         if let Some(endpoint) = actions.forget_creds {
             let _ = self.cred_store.delete(&endpoint);
             self.clear_saved_cred_flag_for_endpoint(&endpoint);
+            needs_redraw = true;
         }
         if let Some((tab_id, proceed)) = actions.auto_reconnect_decision
             && let Some(rt) = self.tab_runtimes.get_mut(&tab_id)
@@ -1106,13 +1592,29 @@ impl RdpTabApp {
             } else {
                 pending.responder.cancel();
             }
+            needs_redraw = true;
         }
+        needs_redraw
     }
 
     #[allow(clippy::too_many_lines)]
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
-        self.drain_session_events();
+        let drain = self.drain_session_events();
+        let now = Instant::now();
+        let fs_hide_deadline = if self.workspace.fullscreen {
+            self.fullscreen_bar.tick(now)
+        } else {
+            None
+        };
 
+        let owner_hwnd = self.owner_hwnd();
+        let switcher_candidates = if self.quick_switcher.is_some() {
+            Some(self.build_switcher_candidates())
+        } else {
+            None
+        };
+
+        let modal_open_before_ui = self.has_modal_open();
         let (Some(window), Some(gpu), Some(egui_winit)) = (
             self.window.clone(),
             self.gpu.as_mut(),
@@ -1125,8 +1627,13 @@ impl RdpTabApp {
         let backend_label = gpu.backend_label.clone();
         let adapter_name = gpu.adapter_name.clone();
         let mut actions = UiFrameActions::default();
+        let mut sidebar_actions = SidebarActions::default();
+        let mut tab_wall_actions = TabWallActions::default();
+        let mut fs_bar_actions = FullscreenBarActions::default();
         let mut auth_outcome = None;
         let mut tls_decision = None;
+        let mut host_outcome = None;
+        let mut switcher_action = None;
         let mut new_draw_rect = None;
         let mut new_avail_rect = None;
 
@@ -1139,7 +1646,9 @@ impl RdpTabApp {
             Some(ActiveTabViewMeta {
                 tab: tab.clone(),
                 remote_size: rt.map_or((1280, 720), |r| r.remote_size),
-                is_live_session: rt.and_then(|r| r.handle.as_ref()).is_some_and(SessionHandle::is_live),
+                is_live_session: rt
+                    .and_then(|r| r.handle.as_ref())
+                    .is_some_and(SessionHandle::is_live),
                 auth: rt.map_or_else(TabAuthMeta::default, |r| r.auth),
                 status_note: rt.and_then(|r| r.status_note.clone()),
                 pending_reconnect: rt
@@ -1149,30 +1658,68 @@ impl RdpTabApp {
             })
         });
 
+        let wall_tiles: Vec<TabWallTileMeta> = if self.workspace.tab_wall_open {
+            let active_id = self.workspace.active_tab_id();
+            let gpu_res = gpu
+                .egui_renderer
+                .callback_resources
+                .get::<DesktopGpuResources>();
+            self.workspace
+                .tabs()
+                .iter()
+                .map(|tab| {
+                    let rt = self.tab_runtimes.get(&tab.id);
+                    TabWallTileMeta {
+                        tab: tab.clone(),
+                        has_gpu_frame: gpu_res.is_some_and(|res| res.stats(tab.id.0).is_some()),
+                        is_live_session: rt
+                            .and_then(|r| r.handle.as_ref())
+                            .is_some_and(SessionHandle::is_live),
+                        is_active: active_id == Some(tab.id),
+                        status_note: rt.and_then(|r| r.status_note.clone()),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let active_is_live_session = active_meta
+            .as_ref()
+            .is_some_and(|m| m.is_live_session && matches!(m.tab.status, TabStatus::Live { .. }));
+
         let full_output = self.egui_ctx.run_ui(raw_input, |root_ui| {
-            render_tab_strip(
-                root_ui,
-                &mut self.sidebar_open,
-                &mut self.workspace,
-                &backend_label,
-                &adapter_name,
-                &mut actions,
-            );
+            if !self.workspace.fullscreen {
+                render_tab_strip(
+                    root_ui,
+                    &mut self.sidebar_open,
+                    &self.workspace,
+                    &backend_label,
+                    &adapter_name,
+                    &mut actions,
+                );
+            }
 
             if !self.workspace.fullscreen
                 && !self.workspace.tab_wall_open
                 && let Some(meta) = &active_meta
             {
-                render_session_toolbar(root_ui, meta, &mut self.workspace.keyboard_grabbed, &mut actions);
+                render_session_toolbar(
+                    root_ui,
+                    meta,
+                    &mut self.workspace.keyboard_grabbed,
+                    &mut actions,
+                );
             }
 
             if self.sidebar_open && !self.workspace.fullscreen {
                 render_sidebar(
                     root_ui,
                     &self.library,
-                    &mut self.quick_connect_input,
-                    &mut self.search_input,
-                    &mut actions,
+                    &self.rdp_snapshot,
+                    &mut self.sidebar_state,
+                    owner_hwnd,
+                    &mut sidebar_actions,
                 );
             }
 
@@ -1180,19 +1727,45 @@ impl RdpTabApp {
                 root_ui,
                 &self.workspace,
                 active_meta.as_ref(),
+                &wall_tiles,
+                &mut self.tab_wall_state,
+                !modal_open_before_ui,
                 ppp,
                 &backend_label,
                 &adapter_name,
                 &mut actions,
+                &mut tab_wall_actions,
             );
             new_avail_rect = avail;
             new_draw_rect = draw;
+
+            if self.workspace.fullscreen && !self.workspace.tab_wall_open {
+                render_fullscreen_mini_bar(
+                    root_ui.ctx(),
+                    &mut self.fullscreen_bar,
+                    self.workspace.tabs(),
+                    self.workspace.active_tab_id(),
+                    active_is_live_session,
+                    self.workspace.keyboard_grabbed,
+                    &mut fs_bar_actions,
+                );
+            } else {
+                self.fullscreen_bar.bar_rect = None;
+            }
 
             if let Some(auth) = self.auth_dialog.as_mut() {
                 auth_outcome = auth.show(root_ui.ctx());
             }
             if let Some(tls) = self.tls_dialog.as_mut() {
                 tls_decision = tls.show(root_ui.ctx());
+            }
+            if let Some(host_dlg) = self.host_dialog.as_mut() {
+                host_outcome = host_dlg.show(root_ui.ctx(), owner_hwnd);
+            }
+            if let (Some(switcher), Some(cands)) =
+                (self.quick_switcher.as_mut(), switcher_candidates.as_deref())
+            {
+                switcher_action = switcher.show(root_ui.ctx(), cands);
             }
         });
 
@@ -1209,8 +1782,10 @@ impl RdpTabApp {
 
         // Avoid letting egui override our custom remote RDP cursor while hovering the desktop.
         let mut filtered_platform = platform_output;
-        let modal_open = self.auth_dialog.is_some() || self.tls_dialog.is_some();
-        if self.pointer_state.cursor_over_desktop && !modal_open && !self.workspace.tab_wall_open {
+        if self.pointer_state.cursor_over_desktop
+            && !modal_open_before_ui
+            && !self.workspace.tab_wall_open
+        {
             filtered_platform.cursor_icon = egui::CursorIcon::Default;
         }
         egui_winit.handle_platform_output(&window, filtered_platform);
@@ -1222,21 +1797,35 @@ impl RdpTabApp {
             pixels_per_point,
             textures_delta,
         );
+        self.unflushed_frame_uploads = 0;
 
-        // Schedule next wake only if egui requested an animation/cursor-blink repaint.
-        if let Some(root_vp) = viewport_output.get(&egui::ViewportId::ROOT) {
+        // Schedule next wake if more session events are queued, egui requested a repaint,
+        // or the fullscreen mini-bar has a pending auto-hide deadline.
+        let mut next_deadline = fs_hide_deadline;
+        if drain.hit_limit {
+            window.request_redraw();
+        } else if let Some(root_vp) = viewport_output.get(&egui::ViewportId::ROOT) {
             if root_vp.repaint_delay.is_zero() {
                 window.request_redraw();
-            } else if let Some(deadline) = std::time::Instant::now().checked_add(root_vp.repaint_delay) {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-            } else {
-                event_loop.set_control_flow(ControlFlow::Wait);
+            } else if let Some(egui_deadline) =
+                Instant::now().checked_add(root_vp.repaint_delay)
+            {
+                next_deadline = Some(match next_deadline {
+                    Some(cur) => cur.min(egui_deadline),
+                    None => egui_deadline,
+                });
             }
         }
+        if let Some(deadline) = next_deadline {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
 
+        let mut redraw = false;
         if let Some(outcome) = auth_outcome {
             self.apply_auth_dialog_outcome(outcome);
-            window.request_redraw();
+            redraw = true;
         }
         if let Some(decision) = tls_decision {
             if let Some(dlg) = self.tls_dialog.take()
@@ -1252,10 +1841,25 @@ impl RdpTabApp {
                 };
             }
             self.promote_next_tls_dialog();
+            redraw = true;
+        }
+        if let Some(outcome) = host_outcome {
+            self.apply_host_dialog_outcome(outcome);
+            redraw = true;
+        }
+        if let Some(sw_action) = switcher_action {
+            self.apply_quick_switcher_action(sw_action);
+            redraw = true;
+        }
+
+        redraw |= self.apply_ui_actions(actions);
+        redraw |= self.apply_sidebar_actions(sidebar_actions);
+        redraw |= self.apply_tab_wall_actions(tab_wall_actions);
+        redraw |= self.apply_fullscreen_bar_actions(fs_bar_actions);
+        if redraw {
             window.request_redraw();
         }
 
-        self.apply_ui_actions(actions);
         self.maybe_request_dynamic_resize();
         self.sync_remote_cursor(event_loop);
     }
@@ -1271,16 +1875,38 @@ impl RdpTabApp {
 
     fn forward_pointer_move(&mut self, position: PhysicalPosition<f64>) {
         self.pointer_state.last_pointer_phys = Some(position);
-        let Some(active_id) = self.active_live_tab_id() else {
-            self.pointer_state.cursor_over_desktop = false;
-            return;
-        };
-        let (Some(draw_rect), Some(win)) = (self.active_draw_rect, &self.window) else {
+
+        let Some(win) = &self.window else {
             self.pointer_state.cursor_over_desktop = false;
             return;
         };
         #[allow(clippy::cast_possible_truncation)]
-        let ppp = win.scale_factor() as f32;
+        let ppp = win.scale_factor().max(0.5) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let lx = (position.x / f64::from(ppp)) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let ly = (position.y / f64::from(ppp)) as f32;
+
+        if self.workspace.fullscreen && !self.workspace.tab_wall_open && !self.has_modal_open() {
+            let now = Instant::now();
+            if self.fullscreen_bar.on_pointer_move(lx, ly, now) {
+                win.request_redraw();
+            }
+            // Keep pointer events over the visible top mini-bar routed to `egui`, never remote RDP.
+            if self.fullscreen_bar.contains_pointer(lx, ly) {
+                self.pointer_state.cursor_over_desktop = false;
+                return;
+            }
+        }
+
+        let Some(active_id) = self.active_live_tab_id() else {
+            self.pointer_state.cursor_over_desktop = false;
+            return;
+        };
+        let Some(draw_rect) = self.active_draw_rect else {
+            self.pointer_state.cursor_over_desktop = false;
+            return;
+        };
         let Some(rt) = self.tab_runtimes.get_mut(&active_id) else {
             self.pointer_state.cursor_over_desktop = false;
             return;
@@ -1391,11 +2017,14 @@ struct ActiveTabViewMeta {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct UiFrameActions {
     activate_tab: Option<TabId>,
     close_tab: Option<TabId>,
     open_demo: bool,
-    connect_host: Option<HostEntry>,
+    toggle_tab_wall: bool,
+    toggle_fullscreen: bool,
+    open_quick_switcher: bool,
     set_scale_mode: Option<(TabId, ScaleMode)>,
     send_ctrl_alt_del: Option<TabId>,
     reconnect_tab: Option<(TabId, bool)>,
@@ -1406,7 +2035,7 @@ struct UiFrameActions {
 fn render_tab_strip(
     root_ui: &mut egui::Ui,
     sidebar_open: &mut bool,
-    workspace: &mut TabWorkspace,
+    workspace: &TabWorkspace,
     backend_label: &str,
     adapter_name: &str,
     actions: &mut UiFrameActions,
@@ -1429,7 +2058,14 @@ fn render_tab_strip(
                     .on_hover_text("Live GPU thumbnail grid (Ctrl+Alt+G)")
                     .clicked()
                 {
-                    workspace.tab_wall_open = !workspace.tab_wall_open;
+                    actions.toggle_tab_wall = true;
+                }
+                if ui
+                    .small_button("Ctrl+K")
+                    .on_hover_text("Fuzzy Quick Switcher (Ctrl+K)")
+                    .clicked()
+                {
+                    actions.open_quick_switcher = true;
                 }
                 ui.separator();
 
@@ -1561,6 +2197,13 @@ fn render_session_toolbar(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
+                        .small_button("Fullscreen")
+                        .on_hover_text("Borderless per-tab fullscreen (F11 / Ctrl+Alt+Enter)")
+                        .clicked()
+                    {
+                        actions.toggle_fullscreen = true;
+                    }
+                    if ui
                         .small_button("Reconnect")
                         .on_hover_text("Reconnect this tab")
                         .clicked()
@@ -1609,72 +2252,19 @@ fn render_session_toolbar(
         });
 }
 
-fn render_sidebar(
-    root_ui: &mut egui::Ui,
-    library: &HostLibrary,
-    quick_connect_input: &mut String,
-    search_input: &mut String,
-    actions: &mut UiFrameActions,
-) {
-    egui::Panel::left("host_sidebar")
-        .default_size(240.0)
-        .resizable(true)
-        .show(root_ui, |ui| {
-            ui.heading("RDPTab");
-            ui.label(
-                RichText::new("Slice 2 · Live IronRDP Sessions")
-                    .small()
-                    .weak(),
-            );
-            ui.separator();
-
-            ui.label(RichText::new("Quick Connect (Live RDP)").strong());
-            let resp = ui.add(
-                egui::TextEdit::singleline(quick_connect_input).hint_text("user@host:3389"),
-            );
-            let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button("Connect").clicked();
-            if submit && let Some(entry) = HostEntry::from_quick_connect(quick_connect_input) {
-                actions.connect_host = Some(entry);
-                quick_connect_input.clear();
-            }
-
-            ui.separator();
-            ui.add(egui::TextEdit::singleline(search_input).hint_text("Filter hosts…"));
-            ui.add_space(4.0);
-
-            let filtered: Vec<HostEntry> = library
-                .search(search_input)
-                .into_iter()
-                .cloned()
-                .collect();
-            if filtered.is_empty() {
-                ui.label(
-                    RichText::new("Enter host[:port] above to connect live, or click + Demo Tab.")
-                        .small()
-                        .weak(),
-                );
-            } else {
-                for host in filtered {
-                    if ui
-                        .button(format!("{}  ({})", host.name, host.endpoint()))
-                        .clicked()
-                    {
-                        actions.connect_host = Some(host);
-                    }
-                }
-            }
-        });
-}
-
+#[allow(clippy::too_many_arguments)]
 fn render_central_area(
     root_ui: &mut egui::Ui,
     workspace: &TabWorkspace,
     active_meta: Option<&ActiveTabViewMeta>,
+    wall_tiles: &[TabWallTileMeta],
+    tab_wall_state: &mut TabWallState,
+    allow_wall_keyboard_nav: bool,
     pixels_per_point: f32,
     backend_label: &str,
     adapter_name: &str,
     actions: &mut UiFrameActions,
+    tab_wall_actions: &mut TabWallActions,
 ) -> (Option<Rect>, Option<Rect>) {
     let mut avail_out = None;
     let mut draw_out = None;
@@ -1691,19 +2281,30 @@ fn render_central_area(
                             "Active GPU backend: {backend_label} ({adapter_name})"
                         ));
                         ui.label(
-                            "Live IronRDP engine ready — strict TLS TOFU + zero-swizzle Bgra8Unorm pipeline.",
+                            "Live IronRDP engine ready — hosts.toml library, read-only .rdp watch, strict TLS TOFU & zero-swizzle GPU pipeline.",
                         );
                         ui.add_space(10.0);
-                        if ui.button("Launch Offline GPU Demo Tab").clicked() {
-                            actions.open_demo = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Launch Offline GPU Demo Tab").clicked() {
+                                actions.open_demo = true;
+                            }
+                            if ui.button("Quick Switcher (Ctrl+K)").clicked() {
+                                actions.open_quick_switcher = true;
+                            }
+                        });
                     });
                 });
                 return;
             }
 
             if workspace.tab_wall_open {
-                render_tab_wall(ui, workspace, &mut actions.activate_tab);
+                render_tab_wall(
+                    ui,
+                    wall_tiles,
+                    tab_wall_state,
+                    allow_wall_keyboard_nav,
+                    tab_wall_actions,
+                );
                 return;
             }
 
@@ -1867,6 +2468,7 @@ fn submit_egui_frame(
         wgpu::CurrentSurfaceTexture::Success(tex)
         | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
         wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            gpu.queue.submit(std::iter::empty());
             let sz = window.inner_size();
             gpu.resize(sz.width, sz.height);
             for id in textures_delta.free.drain() {
@@ -1878,6 +2480,7 @@ fn submit_egui_frame(
         wgpu::CurrentSurfaceTexture::Timeout
         | wgpu::CurrentSurfaceTexture::Occluded
         | wgpu::CurrentSurfaceTexture::Validation => {
+            gpu.queue.submit(std::iter::empty());
             for id in textures_delta.free.drain() {
                 gpu.egui_renderer.free_texture(&id);
             }
@@ -1941,60 +2544,16 @@ fn submit_egui_frame(
     textures_delta.clear();
 }
 
-fn render_tab_wall(
-    ui: &mut egui::Ui,
-    workspace: &TabWorkspace,
-    activate_tab_req: &mut Option<TabId>,
-) {
-    let tabs = workspace.tabs();
-    let cols_u16: u16 = if tabs.len() <= 1 {
-        1
-    } else if tabs.len() <= 4 {
-        2
-    } else {
-        3
-    };
-    let cols = usize::from(cols_u16);
-    let column_divisor = f32::from(cols_u16);
-    let avail = ui.available_size();
-    let pad = 12.0;
-    let tile_w = ((avail.x - pad * (column_divisor + 1.0)) / column_divisor).max(200.0);
-    let tile_h = (tile_w * 9.0 / 16.0).min(280.0);
-
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.add_space(pad);
-        egui::Grid::new("tab_wall_grid")
-            .spacing(Vec2::splat(pad))
-            .show(ui, |ui| {
-                for (idx, tab) in tabs.iter().enumerate() {
-                    let frame = egui::Frame::new()
-                        .fill(Color32::from_gray(28))
-                        .stroke(Stroke::new(1.0, Color32::from_gray(64)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(6));
-                    frame.show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
-                            ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-                                rect,
-                                DesktopBlitCallback { tab_id: tab.id.0 },
-                            ));
-                            if resp.clicked() {
-                                *activate_tab_req = Some(tab.id);
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&tab.host.name).strong());
-                                ui.label(RichText::new(tab.host.endpoint()).small().weak());
-                            });
-                        });
-                    });
-                    if (idx + 1) % cols == 0 {
-                        ui.end_row();
-                    }
-                }
-            });
-    });
+fn host_search_fields(host: &HostEntry) -> Vec<String> {
+    let mut fields = vec![host.address.clone(), host.folder.clone()];
+    if let Some(u) = &host.username {
+        fields.push(u.clone());
+    }
+    if let Some(gw) = &host.gateway {
+        fields.push(gw.clone());
+    }
+    fields.extend(host.tags.iter().cloned());
+    fields
 }
 
 fn build_winit_custom_cursor(
@@ -2084,8 +2643,45 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UiWake) {
-        if let Some(win) = &self.window {
+        // Always drain `event_rx` here so background tabs using `DesktopUpdate`
+        // (`DropPolicy::MustDeliver`) never backpressure-stall when the window is
+        // minimized or occluded and `RedrawRequested` is throttled by the OS.
+        let outcome = self.drain_session_events();
+        let is_minimized = self
+            .window
+            .as_ref()
+            .and_then(|w| w.is_minimized())
+            .unwrap_or(false);
+
+        if self.unflushed_frame_uploads > 0
+            && (is_minimized || self.unflushed_frame_uploads >= UNFLUSHED_UPLOAD_FLUSH_THRESHOLD)
+        {
+            self.flush_pending_gpu_uploads();
+        }
+
+        if let Some(win) = &self.window
+            && !is_minimized
+            && (outcome.processed > 0 || outcome.hit_limit)
+        {
             win.request_redraw();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.workspace.fullscreen {
+            let was_visible = self.fullscreen_bar.visible;
+            let next_deadline = self.fullscreen_bar.tick(Instant::now());
+            if was_visible != self.fullscreen_bar.visible {
+                if let Some(win) = &self.window {
+                    win.request_redraw();
+                }
+            } else if let Some(deadline) = next_deadline {
+                match event_loop.control_flow() {
+                    ControlFlow::Poll => {}
+                    ControlFlow::WaitUntil(cur) if cur <= deadline => {}
+                    _ => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+                }
+            }
         }
     }
 
@@ -2223,5 +2819,22 @@ impl RdpTabApp {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_coalescer_deduplicates_until_drain_begins() {
+        let coalescer = WakeCoalescer::default();
+        assert!(coalescer.request_wake());
+        assert!(!coalescer.request_wake());
+        assert!(!coalescer.request_wake());
+
+        coalescer.begin_drain();
+        assert!(coalescer.request_wake());
+        assert!(!coalescer.request_wake());
     }
 }

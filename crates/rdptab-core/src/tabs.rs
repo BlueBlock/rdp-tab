@@ -260,6 +260,11 @@ impl TabWorkspace {
         self.tabs.iter().find(|t| t.id == id)
     }
 
+    /// Returns the 0-based strip index of `id`, if open.
+    pub fn tab_index(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
     /// Returns a mutable reference to a tab by [`TabId`].
     pub fn tab_mut(&mut self, id: TabId) -> Option<&mut TabModel> {
         self.tabs.iter_mut().find(|t| t.id == id)
@@ -304,6 +309,7 @@ impl TabWorkspace {
                 KeyChord::ArrowLeft => Some(ChordAction::PreviousTab),
                 KeyChord::ArrowRight => Some(ChordAction::NextTab),
                 KeyChord::KeyG => Some(ChordAction::ToggleTabWall),
+                KeyChord::KeyK => Some(ChordAction::OpenQuickSwitcher),
                 KeyChord::Enter => Some(ChordAction::ToggleFullscreen),
                 KeyChord::Digit(d) if (1..=9).contains(&d) => {
                     Some(ChordAction::SelectTabIndex(usize::from(d - 1)))

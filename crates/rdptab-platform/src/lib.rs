@@ -5,6 +5,7 @@
 
 pub mod credentials;
 pub mod env;
+pub mod folder_picker;
 pub mod probe;
 pub mod theme;
 
@@ -13,5 +14,6 @@ pub use env::{
     config_dir, default_username_hint, hosts_library_path, keyboard_layout, known_certs_path,
     local_computer_name,
 };
+pub use folder_picker::{native_folder_picker_available, pick_folder};
 pub use probe::{PlatformCapabilities, probe_platform};
 pub use theme::{SystemTheme, apply_native_window_chrome, detect_system_theme};

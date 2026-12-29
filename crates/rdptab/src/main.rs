@@ -3,14 +3,24 @@
 mod app;
 mod cli;
 mod dialogs;
+mod fullscreen_bar;
+mod host_dialog;
 mod keymap;
+mod sidebar;
+mod switcher_ui;
+mod tab_wall;
+mod watcher;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use rdptab_core::{HostEntry, ImportedRdp, TransportKind, parse_rdp_bytes, scan_rdp_directory};
+use rdptab_core::{
+    HostEntry, HostLibrary, ImportedRdp, TransportKind, parse_rdp_bytes,
+    scan_rdp_directory_recursive,
+};
 use rdptab_gpu::{GpuProbeResult, probe_gpu};
-use rdptab_platform::{PlatformCapabilities, probe_platform};
+use rdptab_platform::{PlatformCapabilities, hosts_library_path, probe_platform};
 use serde::Serialize;
 
 use crate::app::{GuiLaunchOptions, run_gui};
@@ -26,6 +36,9 @@ struct DoctorReport {
 
 #[derive(Debug, Serialize)]
 struct HostsReport {
+    hosts_file: Option<String>,
+    saved_hosts: Vec<HostEntry>,
+    watch_dirs: Vec<String>,
     imported_rdp: Vec<ImportedRdp>,
     errors: Vec<(String, String)>,
 }
@@ -192,12 +205,29 @@ fn run_doctor(as_json: bool) -> ExitCode {
     }
 }
 
-fn run_hosts(dirs: &[std::path::PathBuf], as_json: bool) -> ExitCode {
-    let mut imported_rdp = Vec::new();
+fn run_hosts(dirs: &[PathBuf], as_json: bool) -> ExitCode {
+    let hosts_path = hosts_library_path();
     let mut errors = Vec::new();
+    let mut library = match hosts_path.as_deref() {
+        Some(path) => match HostLibrary::load_from_file(path) {
+            Ok(lib) => lib,
+            Err(err) => {
+                errors.push((path.display().to_string(), err.to_string()));
+                HostLibrary::default()
+            }
+        },
+        None => HostLibrary::default(),
+    };
 
+    // Combine watched directories persisted in `hosts.toml` with CLI `--dir` overrides (deduplicated).
     for dir in dirs {
-        match scan_rdp_directory(dir) {
+        let _ = library.add_watch_dir(dir);
+    }
+    let scan_dirs = library.rdp_watch_dirs;
+
+    let mut imported_rdp = Vec::new();
+    for dir in &scan_dirs {
+        match scan_rdp_directory_recursive(dir, 4) {
             Ok(scan) => {
                 imported_rdp.extend(scan.imported);
                 for (p, msg) in scan.errors {
@@ -209,6 +239,9 @@ fn run_hosts(dirs: &[std::path::PathBuf], as_json: bool) -> ExitCode {
     }
 
     let report = HostsReport {
+        hosts_file: hosts_path.map(|p| p.display().to_string()),
+        saved_hosts: library.hosts,
+        watch_dirs: scan_dirs.iter().map(|d| d.display().to_string()).collect(),
         imported_rdp,
         errors,
     };
@@ -221,16 +254,38 @@ fn run_hosts(dirs: &[std::path::PathBuf], as_json: bool) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
-    } else if report.imported_rdp.is_empty() {
-        println!("No .rdp hosts discovered (pass --dir <folder> to scan .rdp files).");
+    } else if report.saved_hosts.is_empty() && report.imported_rdp.is_empty() {
+        println!(
+            "No saved hosts in hosts.toml or discovered .rdp files (pass --dir <folder> to scan .rdp files)."
+        );
     } else {
-        for item in &report.imported_rdp {
-            println!(
-                "{:<28} {:<32} signed={}",
-                item.host.name,
-                item.host.endpoint(),
-                item.is_signed
-            );
+        if !report.saved_hosts.is_empty() {
+            println!("Saved hosts ({}):", report.saved_hosts.len());
+            for host in &report.saved_hosts {
+                let folder = if host.folder.is_empty() {
+                    "-"
+                } else {
+                    host.folder.as_str()
+                };
+                println!(
+                    "  {:<26} {:<30} folder={:<18} auth={:?}",
+                    host.name,
+                    host.endpoint(),
+                    folder,
+                    host.auth
+                );
+            }
+        }
+        if !report.imported_rdp.is_empty() {
+            println!("Discovered .rdp files ({}):", report.imported_rdp.len());
+            for item in &report.imported_rdp {
+                println!(
+                    "  {:<26} {:<30} signed={}",
+                    item.host.name,
+                    item.host.endpoint(),
+                    item.is_signed
+                );
+            }
         }
     }
 

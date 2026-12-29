@@ -1,13 +1,22 @@
 # Copy this file to `.cargo/config.toml` (gitignored) when iterating on local
-# upstream fixes in a sibling `../IronRDP` checkout.
+# upstream fixes in a sibling `../IronRDP` checkout or configuring local build
+# tool overrides.
 #
 # Ensure `../IronRDP` is on your feature branch off `upstream/master`, then run
 # `cargo build` or `cargo test` in `rdp-tab` to test your changes live before
 # opening an upstream PR to `Devolutions/IronRDP`.
 
+# Windows + Visual Studio 2026 build note (`sound` -> `libopus_sys` via `cmake-rs`):
+# If your standalone `cmake.exe` on PATH is < 4.2 while Visual Studio 18 (2026) is
+# installed, point `CMAKE` at Visual Studio's bundled CMake 4.2+:
+# [env]
+# CMAKE = "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"
+
 # [patch."https://github.com/Devolutions/IronRDP"]
 # ironrdp = { path = "../IronRDP/crates/ironrdp" }
 # ironrdp-client = { path = "../IronRDP/crates/ironrdp-client" }
+# ironrdp-cliprdr = { path = "../IronRDP/crates/ironrdp-cliprdr" }
+# ironrdp-cliprdr-native = { path = "../IronRDP/crates/ironrdp-cliprdr-native" }
 # ironrdp-connector = { path = "../IronRDP/crates/ironrdp-connector" }
 # ironrdp-core = { path = "../IronRDP/crates/ironrdp-core" }
 # ironrdp-displaycontrol = { path = "../IronRDP/crates/ironrdp-displaycontrol" }
@@ -16,7 +25,11 @@
 # ironrdp-graphics = { path = "../IronRDP/crates/ironrdp-graphics" }
 # ironrdp-input = { path = "../IronRDP/crates/ironrdp-input" }
 # ironrdp-pdu = { path = "../IronRDP/crates/ironrdp-pdu" }
+# ironrdp-rdpdr = { path = "../IronRDP/crates/ironrdp-rdpdr" }
+# ironrdp-rdpdr-native = { path = "../IronRDP/crates/ironrdp-rdpdr-native" }
 # ironrdp-rdpfile = { path = "../IronRDP/crates/ironrdp-rdpfile" }
+# ironrdp-rdpsnd = { path = "../IronRDP/crates/ironrdp-rdpsnd" }
+# ironrdp-rdpsnd-native = { path = "../IronRDP/crates/ironrdp-rdpsnd-native" }
 # ironrdp-session = { path = "../IronRDP/crates/ironrdp-session" }
 # ironrdp-sspi-native = { path = "../IronRDP/crates/ironrdp-sspi-native" }
 # ironrdp-tls = { path = "../IronRDP/crates/ironrdp-tls" }

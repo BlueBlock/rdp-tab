@@ -336,6 +336,29 @@ pub enum SessionEvent {
     },
 }
 
+impl SessionEvent {
+    /// Returns the [`TabId`] that emitted this session event.
+    pub const fn tab_id(&self) -> TabId {
+        match *self {
+            Self::AuthInfo { tab_id, .. }
+            | Self::Connected { tab_id, .. }
+            | Self::DesktopSizeChanged { tab_id, .. }
+            | Self::Frame { tab_id, .. }
+            | Self::Pointer { tab_id, .. }
+            | Self::PointerPosition { tab_id, .. }
+            | Self::NetworkStats { tab_id, .. }
+            | Self::GatewayStatus { tab_id, .. }
+            | Self::TlsCertPrompt { tab_id, .. }
+            | Self::AutoReconnecting { tab_id, .. }
+            | Self::AutoReconnected { tab_id }
+            | Self::LogonError { tab_id, .. }
+            | Self::ServerStatus { tab_id, .. }
+            | Self::Disconnected { tab_id, .. }
+            | Self::Failed { tab_id, .. } => tab_id,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

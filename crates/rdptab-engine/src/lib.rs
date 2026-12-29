@@ -13,6 +13,7 @@ pub mod resize;
 pub mod session;
 pub mod tls;
 
+pub use ironrdp_client::rdp::CliprdrBackendFactory;
 pub use demo::spawn_demo_session;
 pub use frame::{
     AutoReconnectResponder, DesktopFrameUpdate, DirtyRect, PointerBitmap, RemotePointer,

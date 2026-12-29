@@ -13,7 +13,9 @@ use ironrdp_client::config::{
     ClipboardType, Config, ConfigBuilder, Destination, SspiBackend, TransportKind as IronTransportKind,
 };
 use ironrdp_client::output_channel::output_channel;
-use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent};
+use ironrdp_client::rdp::{
+    CliprdrBackendFactory, RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent,
+};
 use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_session::SessionError;
@@ -89,6 +91,13 @@ pub struct SessionConnectConfig {
     pub trust_store_path: Option<PathBuf>,
     /// Optional GUI wake callback triggered whenever a session event is emitted.
     pub wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional clipboard backend factory created on the main STA GUI thread.
+    ///
+    /// `RDPTab` never allows `RdpClient::run()` to instantiate `WinClipboard` on its
+    /// background session thread (which has no Win32 message loop or STA pump and would
+    /// race across tabs). Clipboard redirection is only enabled when both `host.clipboard`
+    /// is `true` and a main-thread factory is supplied here.
+    pub cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
 }
 
 impl fmt::Debug for SessionConnectConfig {
@@ -103,6 +112,10 @@ impl fmt::Debug for SessionConnectConfig {
             .field("client_name", &self.client_name)
             .field("auto_reconnect_attempts", &self.auto_reconnect_attempts)
             .field("trust_store_path", &self.trust_store_path)
+            .field(
+                "has_cliprdr_factory",
+                &self.cliprdr_backend_factory.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -305,11 +318,10 @@ pub fn build_ironrdp_config(
         .with_graphics_pipeline(true)
         .with_parallel_graphics(true)
         .with_sound(connect.host.audio)
-        .with_clipboard(if connect.host.clipboard {
-            ClipboardType::Enable
-        } else {
-            ClipboardType::Disable
-        })
+        .with_clipboard(resolve_clipboard_type(
+            connect.host.clipboard,
+            connect.cliprdr_backend_factory.is_some(),
+        ))
         // Never blindly redirect all local drives; explicit per-folder RDPDR is wired in Slice 4.
         .with_rdpdr(false)
         .with_client_build(client_build_number())
@@ -448,7 +460,7 @@ fn apply_credentials_config(
 pub fn spawn_live_session(
     rt: &tokio::runtime::Handle,
     tab_id: TabId,
-    connect: &SessionConnectConfig,
+    mut connect: SessionConnectConfig,
     event_tx: mpsc::Sender<SessionEvent>,
 ) -> Result<SessionHandle, SessionConfigError> {
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -461,10 +473,18 @@ pub fn spawn_live_session(
     );
     let auto_reconnect_attempts = connect.auto_reconnect_attempts;
 
-    let config = build_ironrdp_config(tab_id, connect, event_tx.clone(), Arc::clone(&cancelled))?;
+    let config = build_ironrdp_config(tab_id, &connect, event_tx.clone(), Arc::clone(&cancelled))?;
+    let cliprdr_factory = if connect.host.clipboard {
+        connect.cliprdr_backend_factory.take()
+    } else {
+        None
+    };
 
     let (output_tx, output_rx) = output_channel(128);
     let mut client = RdpClient::new(config, output_tx).with_desktop_updates();
+    if let Some(factory) = cliprdr_factory {
+        client = client.with_cliprdr_backend_factory(factory);
+    }
     if auto_reconnect_attempts > 0 {
         client = client.with_auto_reconnect(auto_reconnect_attempts);
     }
@@ -482,9 +502,10 @@ pub fn spawn_live_session(
     };
 
     // Run `RdpClient::run()` on a dedicated per-tab OS thread driving `Handle::block_on`.
-    // `RdpClient::run()` is `!Send` on Windows (holding `WinClipboard` + `ConnectionTimer`),
-    // so driving it with `Handle::block_on` reuses the shared Tokio I/O reactor while isolating
-    // per-tab clipboard/TLS-prompt thread affinity.
+    // `RdpClient::run()` is `!Send` on Windows (`ConnectionTimer` / optional OS handles),
+    // so driving it with `Handle::block_on` reuses the shared Tokio I/O reactor while
+    // isolating blocking TLS TOFU callbacks off Tokio's worker pool. Clipboard factories
+    // are always injected from the main STA GUI thread rather than created here.
     let rt_for_client = rt.clone();
     let thread_name = format!("rdptab-rdp-{}", tab_id.0);
     std::thread::Builder::new()
@@ -801,6 +822,19 @@ pub fn is_expected_shutdown_error(error: &SessionError) -> bool {
     false
 }
 
+/// Resolves the effective `IronRDP` clipboard channel mode.
+///
+/// Never returns [`ClipboardType::Enable`] unless a caller-owned main-thread clipboard
+/// factory was injected, preventing `RdpClient::run()` from creating a non-STA
+/// `WinClipboard` without a Win32 message pump on its background session thread.
+const fn resolve_clipboard_type(host_enabled: bool, has_factory: bool) -> ClipboardType {
+    if host_enabled && has_factory {
+        ClipboardType::Enable
+    } else {
+        ClipboardType::Disable
+    }
+}
+
 fn normalize_gateway_endpoint(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.contains(':') {
@@ -856,6 +890,7 @@ mod tests {
             trust_store: Arc::new(Mutex::new(TrustStore::default())),
             trust_store_path: None,
             wake_ui: None,
+            cliprdr_backend_factory: None,
         }
     }
 
@@ -905,6 +940,30 @@ mod tests {
         assert_eq!(built.connector().desktop_size.width, 1360);
         assert_eq!(built.connector().desktop_size.height, 769);
         assert!(built.connector().support_dyn_vc_gfx_protocol);
+        assert!(matches!(
+            built.channels().clipboard,
+            ClipboardType::Disable
+        ));
+    }
+
+    #[test]
+    fn resolve_clipboard_type_requires_both_host_opt_in_and_factory() {
+        assert!(matches!(
+            resolve_clipboard_type(false, false),
+            ClipboardType::Disable
+        ));
+        assert!(matches!(
+            resolve_clipboard_type(true, false),
+            ClipboardType::Disable
+        ));
+        assert!(matches!(
+            resolve_clipboard_type(false, true),
+            ClipboardType::Disable
+        ));
+        assert!(matches!(
+            resolve_clipboard_type(true, true),
+            ClipboardType::Enable
+        ));
     }
 
     #[test]
@@ -966,7 +1025,7 @@ mod tests {
         cfg.host.port = port;
 
         let (tx, mut rx) = mpsc::channel(16);
-        let handle = spawn_live_session(rt.handle(), TabId(42), &cfg, tx).unwrap();
+        let handle = spawn_live_session(rt.handle(), TabId(42), cfg, tx).unwrap();
 
         // Give the TCP connect a brief moment to stall on X.224 read, then cancel immediately.
         std::thread::sleep(std::time::Duration::from_millis(80));

@@ -6,11 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::hosts::{AuthMode, HostEntry, ScaleMode, TransportKind, split_host_port};
+use crate::hosts::{
+    AuthMode, HostEntry, ScaleMode, TransportKind, normalize_folder_path, split_host_port,
+};
 
 /// Error returned while reading or decoding a `.rdp` file.
 #[derive(Debug, Error)]
@@ -178,6 +181,15 @@ fn parse_transport(keys: &BTreeMap<String, String>) -> TransportKind {
     }
 }
 
+/// Lightweight read-only change-detection snapshot of `.rdp` files in a watched folder tree.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RdpDirSnapshot {
+    /// Sorted `(path, byte_len, modified_nanos_since_epoch)` entries for `.rdp` files.
+    pub entries: Vec<(PathBuf, u64, Option<u128>)>,
+    /// Non-fatal traversal errors encountered inside subdirectories.
+    pub dir_errors: Vec<(PathBuf, String)>,
+}
+
 /// Scans a directory non-recursively for `.rdp` files and imports valid entries.
 ///
 /// Unreadable or invalid `.rdp` files are recorded in [`RdpScanReport::errors`]
@@ -188,11 +200,7 @@ pub fn scan_rdp_directory(dir: &Path) -> Result<RdpScanReport, RdpImportError> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let is_rdp = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("rdp"));
-        if !is_rdp || !path.is_file() {
+        if !is_rdp_file(&path) {
             continue;
         }
         match std::fs::read(&path)
@@ -208,6 +216,156 @@ pub fn scan_rdp_directory(dir: &Path) -> Result<RdpScanReport, RdpImportError> {
         .imported
         .sort_by_key(|a| a.host.name.to_ascii_lowercase());
     Ok(report)
+}
+
+/// Computes a lightweight strictly read-only snapshot of `.rdp` files under `dir`
+/// up to `max_depth` nested subdirectories (skipping directory symlinks to prevent cycles).
+pub fn snapshot_rdp_directory(
+    dir: &Path,
+    max_depth: usize,
+) -> Result<RdpDirSnapshot, RdpImportError> {
+    // Verify the root directory itself is readable so callers see a clean error if missing.
+    let _ = std::fs::read_dir(dir)?;
+    let mut snapshot = RdpDirSnapshot::default();
+    collect_snapshot_recursive(dir, 0, max_depth, &mut snapshot);
+    snapshot.entries.sort_by(|a, b| a.0.cmp(&b.0));
+    snapshot.dir_errors.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(snapshot)
+}
+
+fn collect_snapshot_recursive(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    snapshot: &mut RdpDirSnapshot,
+) {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            snapshot.dir_errors.push((dir.to_path_buf(), err.to_string()));
+            return;
+        }
+    };
+
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_dir() && !sym_meta.file_type().is_symlink() {
+            if depth < max_depth {
+                collect_snapshot_recursive(&path, depth + 1, max_depth, snapshot);
+            }
+            continue;
+        }
+        if is_rdp_extension(&path)
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos());
+            snapshot.entries.push((path, meta.len(), mtime));
+        }
+    }
+}
+
+/// Scans `dir` read-only for `.rdp` files up to `max_depth` nested subdirectories.
+///
+/// Never modifies or writes any file, preserving `rdpsign.exe` signatures.
+/// Sets each imported entry's `host.folder` to the relative subfolder path within `dir`
+/// (or empty string for files directly inside `dir`).
+pub fn scan_rdp_directory_recursive(
+    dir: &Path,
+    max_depth: usize,
+) -> Result<RdpScanReport, RdpImportError> {
+    // Ensure missing/unreadable root surfaces as an error to the caller.
+    let _ = std::fs::read_dir(dir)?;
+    let mut report = RdpScanReport::default();
+    scan_recursive_inner(dir, dir, 0, max_depth, &mut report);
+    report.imported.sort_by(|a, b| {
+        a.host
+            .folder
+            .to_ascii_lowercase()
+            .cmp(&b.host.folder.to_ascii_lowercase())
+            .then_with(|| {
+                a.host
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.host.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.source_path.cmp(&b.source_path))
+    });
+    Ok(report)
+}
+
+fn scan_recursive_inner(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    report: &mut RdpScanReport,
+) {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            report.errors.push((dir.to_path_buf(), err.to_string()));
+            return;
+        }
+    };
+
+    for entry in read_dir {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                report.errors.push((dir.to_path_buf(), err.to_string()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_dir() && !sym_meta.file_type().is_symlink() {
+            if depth < max_depth {
+                scan_recursive_inner(root, &path, depth + 1, max_depth, report);
+            }
+            continue;
+        }
+        if !is_rdp_file(&path) {
+            continue;
+        }
+        match std::fs::read(&path)
+            .map_err(RdpImportError::Io)
+            .and_then(|b| parse_rdp_bytes(&b, Some(path.clone())))
+        {
+            Ok(mut rdp) => {
+                let rel_folder = path
+                    .parent()
+                    .and_then(|p| p.strip_prefix(root).ok())
+                    .map(|p| normalize_folder_path(&p.to_string_lossy()))
+                    .unwrap_or_default();
+                rdp.host.folder = rel_folder;
+                report.imported.push(rdp);
+            }
+            Err(err) => report.errors.push((path, err.to_string())),
+        }
+    }
+}
+
+fn is_rdp_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rdp"))
+}
+
+fn is_rdp_file(path: &Path) -> bool {
+    is_rdp_extension(path) && path.is_file()
 }
 
 fn decode_rdp_text(bytes: &[u8]) -> Result<String, RdpImportError> {
@@ -283,5 +441,55 @@ mod tests {
                 enhanced_mode: true,
             }
         );
+    }
+
+    #[test]
+    fn recursive_scan_and_snapshot_preserve_signed_rdp_files_read_only() {
+        let root = std::env::temp_dir().join(format!("rdptab_rdp_watch_{}", std::process::id()));
+        let nested = root.join("Prod").join("SQL");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let signed_text = "full address:s:sql-01.example.invalid:3389\r\n\
+                           username:s:dba\r\n\
+                           signature:s:SIGNED_PAYLOAD_12345\r\n";
+        let mut utf16_bytes = vec![0xFF, 0xFE];
+        for unit in signed_text.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let signed_path = nested.join("SQL-01.rdp");
+        std::fs::write(&signed_path, &utf16_bytes).unwrap();
+        let root_path = root.join("Jump.rdp");
+        std::fs::write(&root_path, b"full address:s:jump.example.invalid:3390\n").unwrap();
+
+        let snap1 = snapshot_rdp_directory(&root, 4).unwrap();
+        assert_eq!(snap1.entries.len(), 2);
+
+        let report = scan_rdp_directory_recursive(&root, 4).unwrap();
+        assert_eq!(report.errors.len(), 0);
+        assert_eq!(report.imported.len(), 2);
+        assert_eq!(report.imported[0].host.name, "Jump");
+        assert_eq!(report.imported[0].host.folder, "");
+        assert_eq!(report.imported[1].host.name, "SQL-01");
+        assert_eq!(report.imported[1].host.folder, "Prod/SQL");
+        assert!(report.imported[1].is_signed);
+
+        // Verify byte-for-byte immutability of signed `.rdp` file.
+        let bytes_after = std::fs::read(&signed_path).unwrap();
+        assert_eq!(bytes_after, utf16_bytes);
+
+        // Snapshot stays identical when unchanged, and changes when a new `.rdp` is added.
+        let snap2 = snapshot_rdp_directory(&root, 4).unwrap();
+        assert_eq!(snap1, snap2);
+        std::fs::write(
+            root.join("App02.rdp"),
+            b"full address:s:app02.example.invalid\n",
+        )
+        .unwrap();
+        let snap3 = snapshot_rdp_directory(&root, 4).unwrap();
+        assert_ne!(snap1, snap3);
+        assert_eq!(snap3.entries.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

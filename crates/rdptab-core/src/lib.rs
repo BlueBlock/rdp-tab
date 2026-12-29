@@ -7,12 +7,23 @@
 pub mod hosts;
 pub mod rdp_import;
 pub mod redact;
+pub mod switcher;
 pub mod tabs;
 pub mod trust;
 
-pub use hosts::{AuthMode, HostEntry, HostLibrary, ScaleMode, TransportKind};
-pub use rdp_import::{ImportedRdp, RdpImportError, RdpScanReport, parse_rdp_bytes, scan_rdp_directory};
+pub use hosts::{
+    AuthMode, FolderNode, HostEntry, HostLibrary, HostLibraryError, ScaleMode, TransportKind,
+    normalize_folder_path, normalize_tags,
+};
+pub use rdp_import::{
+    ImportedRdp, RdpDirSnapshot, RdpImportError, RdpScanReport, parse_rdp_bytes,
+    scan_rdp_directory, scan_rdp_directory_recursive, snapshot_rdp_directory,
+};
 pub use redact::{redact_host, redact_path, redact_user};
+pub use switcher::{
+    SwitcherCandidate, SwitcherItemKind, SwitcherMatch, fuzzy_match_score,
+    rank_switcher_candidates,
+};
 pub use tabs::{
     AudioPolicy, ClipboardPolicy, ChordAction, KeyChord, Modifiers, TabId, TabModel, TabStatus,
     TabWorkspace,

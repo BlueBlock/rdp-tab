@@ -4,10 +4,14 @@
 use std::path::PathBuf;
 
 /// Returns the per-user configuration directory for `RDPTab`:
+/// - `RDPTAB_CONFIG_DIR` environment override when non-empty
 /// - Windows: `%APPDATA%\RDPTab`
 /// - macOS: `~/Library/Application Support/RDPTab`
 /// - Linux/Unix: `$XDG_CONFIG_HOME/rdptab` or `~/.config/rdptab`
 pub fn config_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("RDPTAB_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(override_dir));
+    }
     #[cfg(windows)]
     {
         std::env::var_os("APPDATA")
