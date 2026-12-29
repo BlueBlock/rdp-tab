@@ -1,16 +1,17 @@
-//! Slice 1 deterministic dirty-rect test session generator.
+//! Deterministic dirty-rect test session generator.
 //!
 //! Exercises the exact `0x00RRGGBB` + `DirtyRect` streaming pipeline and
-//! multi-tab `tokio` supervision end-to-end before Slice 2 wires live
-//! `ironrdp-client` network streams.
+//! multi-tab `tokio` supervision offline without requiring a remote RDP server.
 
 use std::num::NonZeroU16;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rdptab_core::TabId;
 use tokio::sync::mpsc;
 
 use crate::frame::{DesktopFrameUpdate, DirtyRect, SessionCommand, SessionEvent};
+use crate::session::SessionHandle;
 
 /// Spawns a lightweight synthetic dirty-rect session producing a crisp Windows-style
 /// gradient desktop plus moving animated partial-rect tiles (`0x00RRGGBB`).
@@ -21,11 +22,18 @@ pub fn spawn_demo_session(
     initial_width: u16,
     initial_height: u16,
     event_tx: mpsc::Sender<SessionEvent>,
-    mut cmd_rx: mpsc::Receiver<SessionCommand>,
-) {
+    wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> SessionHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+
     rt.spawn(async move {
         let mut width = initial_width.clamp(320, 3840);
         let mut height = initial_height.clamp(240, 2160);
+        let notify = |wake: &Option<Arc<dyn Fn() + Send + Sync>>| {
+            if let Some(cb) = wake {
+                cb();
+            }
+        };
 
         if event_tx
             .send(SessionEvent::Connected {
@@ -38,18 +46,21 @@ pub fn spawn_demo_session(
         {
             return;
         }
+        notify(&wake_ui);
 
         // Send initial full-frame render.
-        if let Some(full) = render_full_backdrop(width, height, seed)
-            && event_tx
+        if let Some(full) = render_full_backdrop(width, height, seed) {
+            if event_tx
                 .send(SessionEvent::Frame {
                     tab_id,
                     update: full,
                 })
                 .await
                 .is_err()
-        {
-            return;
+            {
+                return;
+            }
+            notify(&wake_ui);
         }
 
         let mut tick: u32 = 0;
@@ -68,6 +79,7 @@ pub fn spawn_demo_session(
                                 height = nh;
                                 if let Some(full) = render_full_backdrop(width, height, seed) {
                                     let _ = event_tx.send(SessionEvent::Frame { tab_id, update: full }).await;
+                                    notify(&wake_ui);
                                 }
                             }
                         }
@@ -77,24 +89,26 @@ pub fn spawn_demo_session(
                                 tab_id,
                                 reason: "Session closed".to_owned(),
                             }).await;
+                            notify(&wake_ui);
                             break;
                         }
                     }
                 }
                 _ = interval.tick() => {
                     tick = tick.wrapping_add(1);
-                    if let Some(patch) = render_dirty_tile(width, height, seed, tick)
-                        && event_tx.try_send(SessionEvent::Frame { tab_id, update: patch }).is_err()
-                    {
-                        // Drop synthetic tick if receiver is saturated or closed.
-                        if event_tx.is_closed() {
-                            break;
+                    if let Some(patch) = render_dirty_tile(width, height, seed, tick) {
+                        match event_tx.try_send(SessionEvent::Frame { tab_id, update: patch }) {
+                            Ok(()) => notify(&wake_ui),
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            Err(mpsc::error::TrySendError::Full(_)) => {}
                         }
                     }
                 }
             }
         }
     });
+
+    SessionHandle::from_demo(cmd_tx)
 }
 
 fn render_full_backdrop(width: u16, height: u16, seed: u32) -> Option<DesktopFrameUpdate> {

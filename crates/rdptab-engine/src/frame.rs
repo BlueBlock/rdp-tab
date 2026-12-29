@@ -1,9 +1,17 @@
-//! Frame update types and session command/event channels shared between
-//! `rdptab-engine`, `rdptab-gpu`, and the `rdptab` UI.
+//! Frame update types, remote pointer payloads, and session command/event channels
+//! shared between `rdptab-engine`, `rdptab-gpu`, and the `rdptab` UI.
 
+use std::fmt;
 use std::num::NonZeroU16;
+use std::sync::Arc;
 
+use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate};
+use ironrdp_graphics::pointer::DecodedPointer;
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use rdptab_core::TabId;
+use tokio::sync::oneshot;
+
+use crate::tls::{TlsCertPrompt, TlsPromptResponder};
 
 /// Inclusive dirty-rectangle coordinates inside a remote desktop framebuffer
 /// (matching `ironrdp_pdu::geometry::InclusiveRectangle`).
@@ -37,6 +45,17 @@ impl DirtyRect {
             top: 0,
             right: width.get() - 1,
             bottom: height.get() - 1,
+        }
+    }
+}
+
+impl From<InclusiveRectangle> for DirtyRect {
+    fn from(rect: InclusiveRectangle) -> Self {
+        Self {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
         }
     }
 }
@@ -78,9 +97,102 @@ impl DesktopFrameUpdate {
             region,
         })
     }
+
+    /// Converts an `IronRDP` [`DesktopUpdate`] directly with zero pixel copying or swizzling.
+    pub fn from_ironrdp(update: DesktopUpdate) -> Option<Self> {
+        let (pixels, full_width, full_height, rect) = update.into_parts();
+        Self::new(pixels, full_width, full_height, DirtyRect::from(rect))
+    }
 }
 
-/// Commands sent from the UI to an active session task.
+/// Decoded RGBA remote cursor bitmap received from the RDP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PointerBitmap {
+    /// Cursor width in pixels.
+    pub width: u16,
+    /// Cursor height in pixels.
+    pub height: u16,
+    /// Hotspot X offset in pixels from the left edge.
+    pub hotspot_x: u16,
+    /// Hotspot Y offset in pixels from the top edge.
+    pub hotspot_y: u16,
+    /// Straight-alpha RGBA bytes (`width * height * 4`).
+    pub rgba: Vec<u8>,
+}
+
+impl PointerBitmap {
+    /// Wraps a decoded `IronRDP` pointer bitmap.
+    pub fn from_decoded(ptr: &DecodedPointer) -> Self {
+        Self {
+            width: ptr.width,
+            height: ptr.height,
+            hotspot_x: ptr.hotspot_x,
+            hotspot_y: ptr.hotspot_y,
+            rgba: ptr.bitmap_data.clone(),
+        }
+    }
+}
+
+/// Desired remote cursor shape while hovering over a tab's remote desktop viewport.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RemotePointer {
+    /// Standard OS default arrow cursor.
+    #[default]
+    Default,
+    /// Hide the local cursor over the remote viewport.
+    Hidden,
+    /// Custom RGBA bitmap cursor supplied by the server.
+    Bitmap(Arc<PointerBitmap>),
+}
+
+/// One-shot responder controlling whether an interrupted session proceeds with
+/// cookie-based automatic reconnection.
+///
+/// Dropping this responder without deciding automatically cancels reconnection
+/// so closed tabs never hang in a pending reconnect loop.
+pub struct AutoReconnectResponder {
+    sender: Option<oneshot::Sender<AutoReconnectDecision>>,
+}
+
+impl AutoReconnectResponder {
+    pub(crate) fn new(sender: oneshot::Sender<AutoReconnectDecision>) -> Self {
+        Self {
+            sender: Some(sender),
+        }
+    }
+
+    /// Allows the pending automatic reconnect attempt to proceed.
+    pub fn allow(mut self) {
+        if let Some(tx) = self.sender.take() {
+            let _ = tx.send(AutoReconnectDecision::Continue);
+        }
+    }
+
+    /// Cancels automatic reconnection and ends the session cleanly.
+    pub fn cancel(mut self) {
+        if let Some(tx) = self.sender.take() {
+            let _ = tx.send(AutoReconnectDecision::Stop);
+        }
+    }
+}
+
+impl Drop for AutoReconnectResponder {
+    fn drop(&mut self) {
+        if let Some(tx) = self.sender.take() {
+            let _ = tx.send(AutoReconnectDecision::Stop);
+        }
+    }
+}
+
+impl fmt::Debug for AutoReconnectResponder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutoReconnectResponder")
+            .field("pending", &self.sender.is_some())
+            .finish()
+    }
+}
+
+/// Commands sent from the UI to a synthetic demo session task.
 #[derive(Debug, Clone)]
 pub enum SessionCommand {
     /// Request a dynamic remote desktop resize (`MS-RDPEDISP`).
@@ -99,8 +211,17 @@ pub enum SessionCommand {
 }
 
 /// Events emitted by a supervised session task back to the UI/GPU thread.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum SessionEvent {
+    /// Negotiated authentication metadata reported before `Connected`.
+    AuthInfo {
+        /// Owning tab.
+        tab_id: TabId,
+        /// Whether TLS enhanced security was negotiated.
+        certificate: bool,
+        /// Whether Kerberos authenticated the `CredSSP` exchange.
+        kerberos: bool,
+    },
     /// Session reached live state.
     Connected {
         /// Owning tab.
@@ -110,6 +231,15 @@ pub enum SessionEvent {
         /// Initial desktop height.
         height: u16,
     },
+    /// Server reported a new framebuffer resolution (after activation or dynamic resize).
+    DesktopSizeChanged {
+        /// Owning tab.
+        tab_id: TabId,
+        /// New remote framebuffer width.
+        width: u16,
+        /// New remote framebuffer height.
+        height: u16,
+    },
     /// Dirty-rect framebuffer update ready for direct GPU upload.
     Frame {
         /// Owning tab.
@@ -117,12 +247,92 @@ pub enum SessionEvent {
         /// Validated `0x00RRGGBB` dirty-rect pixels.
         update: DesktopFrameUpdate,
     },
+    /// Server updated the remote pointer appearance.
+    Pointer {
+        /// Owning tab.
+        tab_id: TabId,
+        /// New remote pointer state.
+        pointer: RemotePointer,
+    },
+    /// Server requested moving the local pointer to remote coordinates `(x, y)`.
+    PointerPosition {
+        /// Owning tab.
+        tab_id: TabId,
+        /// Remote X coordinate.
+        x: u16,
+        /// Remote Y coordinate.
+        y: u16,
+    },
+    /// Server-measured network round-trip latency and bandwidth.
+    NetworkStats {
+        /// Owning tab.
+        tab_id: TabId,
+        /// Average RTT in milliseconds.
+        rtt_ms: u32,
+        /// Estimated bandwidth in kbps, if reported.
+        bandwidth_kbps: Option<u32>,
+    },
+    /// Reports whether the active transport connected through an RD Gateway.
+    GatewayStatus {
+        /// Owning tab.
+        tab_id: TabId,
+        /// `true` when traffic traverses an RD Gateway.
+        via_gateway: bool,
+    },
+    /// Server presented an untrusted or changed TLS certificate requiring interactive TOFU approval.
+    TlsCertPrompt {
+        /// Owning tab.
+        tab_id: TabId,
+        /// Certificate details and validation reason for display.
+        prompt: Box<TlsCertPrompt>,
+        /// One-shot responder that unblocks the TLS handshake.
+        responder: TlsPromptResponder,
+    },
+    /// Active session was interrupted and is asking whether to proceed with automatic reconnect.
+    AutoReconnecting {
+        /// Owning tab.
+        tab_id: TabId,
+        /// 1-based attempt number.
+        attempt: u32,
+        /// Maximum configured retry attempts.
+        max_attempts: u32,
+        /// One-shot responder allowing or cancelling reconnection.
+        responder: AutoReconnectResponder,
+    },
+    /// Cookie-based automatic reconnection succeeded.
+    AutoReconnected {
+        /// Owning tab.
+        tab_id: TabId,
+    },
+    /// Informational server logon error/warning notification.
+    LogonError {
+        /// Owning tab.
+        tab_id: TabId,
+        /// Human-readable server notification summary.
+        message: String,
+    },
+    /// Progress message from a connection broker or server.
+    ServerStatus {
+        /// Owning tab.
+        tab_id: TabId,
+        /// Human-readable status text.
+        description: String,
+    },
     /// Session terminated cleanly.
     Disconnected {
         /// Owning tab.
         tab_id: TabId,
         /// Disconnect reason.
         reason: String,
+    },
+    /// Session failed during connection or active transport.
+    Failed {
+        /// Owning tab.
+        tab_id: TabId,
+        /// Human-readable diagnostic message.
+        error: String,
+        /// Whether this error indicates authentication/credential rejection (`CredSSP` / access denied).
+        auth_error: bool,
     },
 }
 
@@ -158,5 +368,34 @@ mod tests {
             bottom: 5,
         };
         assert!(DesktopFrameUpdate::new(vec![0; 36], w, h, oob).is_none());
+    }
+
+    #[test]
+    fn converts_ironrdp_desktop_update_zero_copy() {
+        let w = NonZeroU16::new(64).unwrap();
+        let h = NonZeroU16::new(32).unwrap();
+        let rect = InclusiveRectangle {
+            left: 4,
+            top: 6,
+            right: 13,
+            bottom: 15,
+        };
+        let iron = DesktopUpdate::new(vec![0x00AB_CDEF; 100], w, h, rect).unwrap();
+        let frame = DesktopFrameUpdate::from_ironrdp(iron).unwrap();
+        assert_eq!(frame.full_width, w);
+        assert_eq!(frame.full_height, h);
+        assert_eq!(frame.region.left, 4);
+        assert_eq!(frame.region.right, 13);
+        assert_eq!(frame.pixels.len(), 100);
+        assert_eq!(frame.pixels[0], 0x00AB_CDEF);
+    }
+
+    #[test]
+    fn auto_reconnect_responder_cancels_on_drop() {
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let _responder = AutoReconnectResponder::new(tx);
+        }
+        assert_eq!(rx.try_recv(), Ok(AutoReconnectDecision::Stop));
     }
 }

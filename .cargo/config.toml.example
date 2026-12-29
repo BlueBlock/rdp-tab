@@ -13,9 +13,12 @@
 # ironrdp-displaycontrol = { path = "../IronRDP/crates/ironrdp-displaycontrol" }
 # ironrdp-egfx = { path = "../IronRDP/crates/ironrdp-egfx" }
 # ironrdp-egfx-native = { path = "../IronRDP/crates/ironrdp-egfx-native" }
+# ironrdp-graphics = { path = "../IronRDP/crates/ironrdp-graphics" }
+# ironrdp-input = { path = "../IronRDP/crates/ironrdp-input" }
 # ironrdp-pdu = { path = "../IronRDP/crates/ironrdp-pdu" }
 # ironrdp-rdpfile = { path = "../IronRDP/crates/ironrdp-rdpfile" }
 # ironrdp-session = { path = "../IronRDP/crates/ironrdp-session" }
 # ironrdp-sspi-native = { path = "../IronRDP/crates/ironrdp-sspi-native" }
+# ironrdp-tls = { path = "../IronRDP/crates/ironrdp-tls" }
 # ironrdp-tokio = { path = "../IronRDP/crates/ironrdp-tokio" }
 # ironrdp-vmconnect = { path = "../IronRDP/crates/ironrdp-vmconnect" }

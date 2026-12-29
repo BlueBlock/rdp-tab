@@ -9,9 +9,48 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ironrdp-connector.workspace = true
+ironrdp-graphics.workspace = true
+ironrdp-input.workspace = true
+ironrdp-pdu.workspace = true
+ironrdp-session.workspace = true
+ironrdp-tls.workspace = true
 rdptab-core.workspace = true
+sha2.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+x509-cert.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Windows best-native stack: rustls, Windows Native SSPI, shared Progressive workers,
+# Media Foundation H.264/AVC444 (`ironrdp-egfx-native` enabled automatically when `openh264`
+# is omitted), clipboard, audio, rdpdr, RD Gateway, and Hyper-V VMConnect.
+ironrdp-client = { workspace = true, features = [
+    "rustls",
+    "native-sspi",
+    "parallel-graphics",
+    "clipboard",
+    "sound",
+    "rdpdr",
+    "gateway",
+    "vmconnect",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+# macOS / Linux native stack: rustls, shared Progressive workers, bundled OpenH264,
+# clipboard, audio, rdpdr, and RD Gateway.
+ironrdp-client = { workspace = true, features = [
+    "rustls",
+    "parallel-graphics",
+    "openh264",
+    "clipboard",
+    "sound",
+    "rdpdr",
+    "gateway",
+] }
 
 [lints]
 workspace = true

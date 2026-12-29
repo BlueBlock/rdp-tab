@@ -24,12 +24,21 @@ rdptab-engine = { path = "crates/rdptab-engine" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.6", features = ["derive"] }
-egui = "0.38"
+egui = { version = "0.38", features = ["default_fonts"] }
 egui-wgpu = "0.38"
 egui-winit = "0.38"
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0", default-features = false }
+ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
+ironrdp-graphics = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
+ironrdp-input = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
+ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0", default-features = false }
 pollster = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+smallvec = "1.15"
 thiserror = "2.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 toml = "1.2"
@@ -38,6 +47,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "30.0"
 windows = "0.101"
 winit = "0.30"
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]

@@ -17,4 +17,7 @@ pub use tabs::{
     AudioPolicy, ClipboardPolicy, ChordAction, KeyChord, Modifiers, TabId, TabModel, TabStatus,
     TabWorkspace,
 };
-pub use trust::{CertCheck, TrustStore, normalize_fingerprint};
+pub use trust::{
+    CertCheck, CertPin, TrustStore, TrustStoreError, format_fingerprint_colons,
+    normalize_fingerprint,
+};

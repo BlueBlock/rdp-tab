@@ -2,7 +2,7 @@
 
 **Fast, native, cross-platform tabbed RDP client** — written in Rust and powered by [IronRDP](https://github.com/Devolutions/IronRDP).
 
-> **Status:** Early scaffolding (`v1-spec` draft). See [docs/v1-spec.md](docs/v1-spec.md) for the full design and implementation slices.
+> **Status:** Active development — Slice 1 (GPU/platform POC) and Slice 2 (live multi-tab IronRDP sessions) complete. See [docs/v1-spec.md](docs/v1-spec.md) for the full design and implementation slices.
 
 ## Highlights (Planned V1)
 

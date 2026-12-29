@@ -13,6 +13,10 @@ pub struct TabId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum TabStatus {
+    /// Waiting for the user to supply credentials in the interactive auth prompt.
+    AwaitingCredentials,
+    /// Waiting for the user to inspect and approve an untrusted or changed TLS certificate.
+    AwaitingTlsTrust,
     /// Initial handshake / TLS / `CredSSP` in progress.
     Connecting,
     /// Session is live and receiving desktop updates.

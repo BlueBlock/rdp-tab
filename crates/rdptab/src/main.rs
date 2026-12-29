@@ -2,11 +2,13 @@
 
 mod app;
 mod cli;
+mod dialogs;
+mod keymap;
 
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use rdptab_core::{HostEntry, ImportedRdp, parse_rdp_bytes, scan_rdp_directory};
+use rdptab_core::{HostEntry, ImportedRdp, TransportKind, parse_rdp_bytes, scan_rdp_directory};
 use rdptab_gpu::{GpuProbeResult, probe_gpu};
 use rdptab_platform::{PlatformCapabilities, probe_platform};
 use serde::Serialize;
@@ -41,19 +43,18 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Commands::Doctor { json }) => run_doctor(json),
         Some(Commands::Hosts { dirs, json }) => run_hosts(&dirs, json),
-        Some(Commands::Demo { tabs }) => {
-            launch_or_exit(GuiLaunchOptions {
-                initial_hosts: Vec::new(),
-                demo_tabs: tabs.clamp(1, 12),
-            })
-        }
+        Some(Commands::Demo { tabs }) => launch_or_exit(GuiLaunchOptions {
+            initial_hosts: Vec::new(),
+            demo_tabs: tabs.clamp(1, 12),
+        }),
         Some(Commands::Open { files }) => {
             let mut hosts = Vec::new();
             for path in files {
                 match std::fs::read(&path)
                     .map_err(|e| e.to_string())
-                    .and_then(|b| parse_rdp_bytes(&b, Some(path.clone())).map_err(|e| e.to_string()))
-                {
+                    .and_then(|b| {
+                        parse_rdp_bytes(&b, Some(path.clone())).map_err(|e| e.to_string())
+                    }) {
                     Ok(rdp) => hosts.push(rdp.host),
                     Err(err) => {
                         eprintln!("error: failed to import {}: {err}", path.display());
@@ -66,11 +67,36 @@ fn main() -> ExitCode {
                 demo_tabs: 0,
             })
         }
-        Some(Commands::Connect { target }) => {
-            let Some(host) = HostEntry::from_quick_connect(&target) else {
+        Some(Commands::Connect {
+            target,
+            user,
+            domain,
+            gateway,
+            vmconnect,
+        }) => {
+            let Some(mut host) = HostEntry::from_quick_connect(&target) else {
                 eprintln!("error: invalid target `{target}`");
                 return ExitCode::from(2);
             };
+            if let Some(u) = user.filter(|s| !s.trim().is_empty()) {
+                host.username = Some(u);
+            }
+            if let Some(d) = domain.filter(|s| !s.trim().is_empty()) {
+                host.domain = Some(d);
+            }
+            if let Some(gw) = gateway.filter(|s| !s.trim().is_empty()) {
+                host.gateway = Some(gw);
+            }
+            if let Some(vm_id) = vmconnect.filter(|s| !s.trim().is_empty()) {
+                // Default to Hyper-V VMConnect port 2179 when the user didn't specify a custom port.
+                if !target.contains(':') || target.ends_with(']') {
+                    host.port = 2179;
+                }
+                host.transport = TransportKind::HyperVVmConnect {
+                    vm_id,
+                    enhanced_mode: true,
+                };
+            }
             launch_or_exit(GuiLaunchOptions {
                 initial_hosts: vec![host],
                 demo_tabs: 0,

@@ -31,21 +31,33 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Launch GUI with synthetic multi-tab dirty-rect GPU demo sessions (Slice 1 verification).
+    /// Launch GUI with synthetic multi-tab dirty-rect GPU demo sessions (offline GPU verification).
     Demo {
         /// Number of synthetic dirty-rect tabs to open on startup.
         #[arg(long, default_value_t = 3)]
         tabs: usize,
     },
-    /// Launch GUI and open one or more `.rdp` files read-only as tabs.
+    /// Launch GUI and open one or more `.rdp` files read-only as live tabs.
     Open {
         /// Paths to `.rdp` files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Launch GUI and quick-connect to a host (`host`, `host:port`, or `user@host:port`).
+    /// Launch GUI and connect to a live RDP host (`host`, `host:port`, or `user@host:port`).
     Connect {
         /// Target host specification.
         target: String,
+        /// Optional username (never pass passwords on the command line).
+        #[arg(short, long)]
+        user: Option<String>,
+        /// Optional Windows domain / workgroup name.
+        #[arg(short, long)]
+        domain: Option<String>,
+        /// Optional RD Gateway (`MS-TSGU`) hostname (`host` or `host:port`).
+        #[arg(long)]
+        gateway: Option<String>,
+        /// Connect to a Hyper-V VM console by VM GUID (Windows only, defaults to port 2179).
+        #[arg(long, value_name = "VM_GUID")]
+        vmconnect: Option<String>,
     },
 }
