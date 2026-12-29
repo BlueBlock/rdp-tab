@@ -131,6 +131,8 @@ pub struct FullscreenBarActions {
     pub send_ctrl_alt_del: Option<TabId>,
     /// Toggle keyboard grab.
     pub toggle_keyboard_grab: bool,
+    /// Toggle mute on the active tab.
+    pub toggle_active_mute: bool,
     /// Exit borderless fullscreen.
     pub exit_fullscreen: bool,
     /// Toggle mini-bar pin state.
@@ -218,6 +220,8 @@ pub fn render_fullscreen_mini_bar(
                             actions.send_ctrl_alt_del = Some(id);
                         }
 
+                        render_fullscreen_audio_toggle(ui, tabs, active_tab_id, actions);
+
                         let grab_text = if keyboard_grabbed {
                             RichText::new("Ungrab Keys")
                                 .small()
@@ -249,6 +253,34 @@ pub fn render_fullscreen_mini_bar(
         });
 
     state.bar_rect = Some(area_resp.response.rect);
+}
+
+fn render_fullscreen_audio_toggle(
+    ui: &mut egui::Ui,
+    tabs: &[TabModel],
+    active_tab_id: Option<TabId>,
+    actions: &mut FullscreenBarActions,
+) {
+    let Some(active_tab) = active_tab_id.and_then(|id| tabs.iter().find(|t| t.id == id)) else {
+        return;
+    };
+    if !active_tab.host.audio {
+        return;
+    }
+    let mute_text = if active_tab.muted {
+        RichText::new("Muted")
+            .small()
+            .color(Color32::from_rgb(252, 165, 165))
+    } else {
+        RichText::new("Audio").small()
+    };
+    if ui
+        .selectable_label(active_tab.muted, mute_text)
+        .on_hover_text("Toggle per-tab audio mute")
+        .clicked()
+    {
+        actions.toggle_active_mute = true;
+    }
 }
 
 fn render_fullscreen_tab_pills(

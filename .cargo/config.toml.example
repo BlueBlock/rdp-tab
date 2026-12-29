@@ -12,6 +12,11 @@
 # [env]
 # CMAKE = "C:\\Program Files\\Microsoft Visual Studio\\18\\Enterprise\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"
 
+# When patching `ironrdp-client` against `../IronRDP`, uncomment ALL direct
+# `ironrdp-*` crates listed in `Cargo.toml` (`ironrdp-client`, `ironrdp-connector`,
+# `ironrdp-graphics`, `ironrdp-input`, `ironrdp-pdu`, `ironrdp-session`, `ironrdp-tls`)
+# alongside any leaf crate you are modifying so Cargo unifies types and features
+# (such as `ironrdp-tls/rustls`) into a single graph.
 # [patch."https://github.com/Devolutions/IronRDP"]
 # ironrdp = { path = "../IronRDP/crates/ironrdp" }
 # ironrdp-client = { path = "../IronRDP/crates/ironrdp-client" }

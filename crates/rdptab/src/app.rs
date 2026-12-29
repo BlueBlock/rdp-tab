@@ -15,8 +15,8 @@ use egui_wgpu::Renderer as EguiWgpuRenderer;
 use egui_wgpu::ScreenDescriptor;
 use egui_winit::State as EguiWinitState;
 use rdptab_core::{
-    AuthMode, ChordAction, HostEntry, HostLibrary, ScaleMode, SwitcherCandidate, SwitcherItemKind,
-    TabId, TabModel, TabStatus, TabWorkspace, TransportKind, TrustStore,
+    AudioPolicy, AuthMode, ChordAction, HostEntry, HostLibrary, ScaleMode, SwitcherCandidate,
+    SwitcherItemKind, TabId, TabModel, TabStatus, TabWorkspace, TransportKind, TrustStore,
 };
 use rdptab_engine::{
     AutoReconnectResponder, InputOp, PointerBitmap, RemotePointer, SessionConnectConfig,
@@ -518,6 +518,53 @@ impl RdpTabApp {
                 .sync_to_active(active_idx, self.workspace.tabs().len());
         }
         self.workspace.tab_wall_open = target;
+        self.sync_audio_arbitration();
+    }
+
+    /// Pushes current `TabWorkspace` audio arbitration state lock-free to every open tab.
+    fn sync_audio_arbitration(&self) {
+        for tab in self.workspace.tabs() {
+            if let Some(rt) = self.tab_runtimes.get(&tab.id)
+                && let Some(handle) = &rt.handle
+            {
+                handle.set_audio_enabled(self.workspace.tab_allows_audio(tab.id));
+            }
+        }
+    }
+
+    fn toggle_tab_mute(&mut self, tab_id: TabId) {
+        if let Some(tab) = self.workspace.tab_mut(tab_id)
+            && tab.host.audio
+        {
+            tab.muted = !tab.muted;
+            self.sync_audio_arbitration();
+        }
+    }
+
+    fn toggle_tab_keep_audio(&mut self, tab_id: TabId) {
+        if let Some(tab) = self.workspace.tab_mut(tab_id)
+            && tab.host.audio
+        {
+            tab.audio_keep_playing = !tab.audio_keep_playing;
+            self.sync_audio_arbitration();
+        }
+    }
+
+    fn cycle_audio_policy(&mut self) {
+        self.workspace.audio_policy = self.workspace.audio_policy.cycle();
+        self.sync_audio_arbitration();
+    }
+
+    fn cycle_active_tab(&mut self, delta: isize) {
+        self.release_active_tab_inputs();
+        self.workspace.cycle_tab(delta);
+        self.pointer_state.cursor_applied_remote = false;
+        if let Some(id) = self.workspace.active_tab_id()
+            && let Some(rt) = self.tab_runtimes.get_mut(&id)
+        {
+            rt.cursor_dirty = true;
+        }
+        self.sync_audio_arbitration();
     }
 
     fn open_quick_switcher(&mut self) {
@@ -681,6 +728,7 @@ impl RdpTabApp {
             if let Some(rt) = self.tab_runtimes.get_mut(&id) {
                 rt.cursor_dirty = true;
             }
+            self.sync_audio_arbitration();
         }
     }
 
@@ -715,12 +763,14 @@ impl RdpTabApp {
                 ..TabRuntime::default()
             },
         );
+        self.sync_audio_arbitration();
     }
 
     fn open_live_tab(&mut self, host: HostEntry) {
         self.release_active_tab_inputs();
         let tab_id = self.workspace.open_tab(host.clone());
         self.tab_runtimes.insert(tab_id, TabRuntime::default());
+        self.sync_audio_arbitration();
         self.initiate_live_connect(tab_id, host, false, None);
     }
 
@@ -830,6 +880,7 @@ impl RdpTabApp {
             // Clipboard remains safely disabled until Slice 4 injects a main-thread STA
             // active-tab clipboard arbiter (avoiding non-STA `WinClipboard` on worker threads).
             cliprdr_backend_factory: None,
+            initial_audio_muted: !self.workspace.tab_allows_audio(tab_id),
         };
 
         if let Some(tab) = self.workspace.tab_mut(tab_id) {
@@ -852,6 +903,7 @@ impl RdpTabApp {
                 }
                 rt.status_note = Some("Handshaking…".to_owned());
                 self.pointer_state.desktop_focused = true;
+                self.sync_audio_arbitration();
             }
             Err(err) => {
                 if let Some(tab) = self.workspace.tab_mut(tab_id) {
@@ -900,6 +952,7 @@ impl RdpTabApp {
             res.remove_tab(id.0);
         }
         self.restore_local_cursor();
+        self.sync_audio_arbitration();
     }
 
     fn shutdown_all_sessions(&mut self) {
@@ -1207,22 +1260,10 @@ impl RdpTabApp {
                 self.workspace.keyboard_grabbed = !self.workspace.keyboard_grabbed;
             }
             ChordAction::PreviousTab => {
-                self.workspace.cycle_tab(-1);
-                self.pointer_state.cursor_applied_remote = false;
-                if let Some(id) = self.workspace.active_tab_id()
-                    && let Some(rt) = self.tab_runtimes.get_mut(&id)
-                {
-                    rt.cursor_dirty = true;
-                }
+                self.cycle_active_tab(-1);
             }
             ChordAction::NextTab => {
-                self.workspace.cycle_tab(1);
-                self.pointer_state.cursor_applied_remote = false;
-                if let Some(id) = self.workspace.active_tab_id()
-                    && let Some(rt) = self.tab_runtimes.get_mut(&id)
-                {
-                    rt.cursor_dirty = true;
-                }
+                self.cycle_active_tab(1);
             }
             ChordAction::SelectTabIndex(idx) => {
                 if let Some(tab) = self.workspace.tabs().get(idx) {
@@ -1503,14 +1544,7 @@ impl RdpTabApp {
             needs_redraw = true;
         }
         if let Some(delta) = fs.cycle_tab {
-            self.release_active_tab_inputs();
-            self.workspace.cycle_tab(delta);
-            self.pointer_state.cursor_applied_remote = false;
-            if let Some(id) = self.workspace.active_tab_id()
-                && let Some(rt) = self.tab_runtimes.get_mut(&id)
-            {
-                rt.cursor_dirty = true;
-            }
+            self.cycle_active_tab(delta);
             needs_redraw = true;
         }
         if fs.toggle_tab_wall {
@@ -1531,6 +1565,12 @@ impl RdpTabApp {
         if fs.toggle_keyboard_grab {
             self.release_active_tab_inputs();
             self.workspace.keyboard_grabbed = !self.workspace.keyboard_grabbed;
+            needs_redraw = true;
+        }
+        if fs.toggle_active_mute
+            && let Some(id) = self.workspace.active_tab_id()
+        {
+            self.toggle_tab_mute(id);
             needs_redraw = true;
         }
         if fs.exit_fullscreen {
@@ -1568,6 +1608,18 @@ impl RdpTabApp {
         }
         if actions.open_quick_switcher {
             self.open_quick_switcher();
+            needs_redraw = true;
+        }
+        if actions.cycle_audio_policy {
+            self.cycle_audio_policy();
+            needs_redraw = true;
+        }
+        if let Some(tab_id) = actions.toggle_tab_mute {
+            self.toggle_tab_mute(tab_id);
+            needs_redraw = true;
+        }
+        if let Some(tab_id) = actions.toggle_tab_keep_audio {
+            self.toggle_tab_keep_audio(tab_id);
             needs_redraw = true;
         }
         if let Some((tab_id, mode)) = actions.set_scale_mode
@@ -1721,6 +1773,7 @@ impl RdpTabApp {
                 render_session_toolbar(
                     root_ui,
                     meta,
+                    self.workspace.audio_policy,
                     &mut self.workspace.keyboard_grabbed,
                     &mut actions,
                 );
@@ -2037,6 +2090,9 @@ struct UiFrameActions {
     toggle_tab_wall: bool,
     toggle_fullscreen: bool,
     open_quick_switcher: bool,
+    cycle_audio_policy: bool,
+    toggle_tab_mute: Option<TabId>,
+    toggle_tab_keep_audio: Option<TabId>,
     set_scale_mode: Option<(TabId, ScaleMode)>,
     send_ctrl_alt_del: Option<TabId>,
     reconnect_tab: Option<(TabId, bool)>,
@@ -2082,46 +2138,7 @@ fn render_tab_strip(
                 let active_id = workspace.active_tab_id();
                 for tab in workspace.tabs() {
                     let is_active = !workspace.tab_wall_open && active_id == Some(tab.id);
-                    let dot_color = match tab.status {
-                        TabStatus::Live { .. } => Color32::from_rgb(52, 211, 153),
-                        TabStatus::AwaitingCredentials
-                        | TabStatus::AwaitingTlsTrust
-                        | TabStatus::Connecting
-                        | TabStatus::Reconnecting { .. } => Color32::from_rgb(251, 191, 36),
-                        TabStatus::Disconnected { .. } => Color32::from_gray(130),
-                        TabStatus::Failed { .. } => Color32::from_rgb(248, 113, 113),
-                    };
-
-                    egui::Frame::new()
-                        .fill(if is_active {
-                            Color32::from_rgb(37, 99, 235)
-                        } else {
-                            Color32::from_gray(38)
-                        })
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (dot_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                ui.painter()
-                                    .circle_filled(dot_rect.center(), 4.0, dot_color);
-                                if ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(&tab.host.name).color(Color32::WHITE),
-                                        )
-                                        .sense(Sense::click()),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.activate_tab = Some(tab.id);
-                                }
-                                if ui.small_button("×").on_hover_text("Close tab").clicked() {
-                                    actions.close_tab = Some(tab.id);
-                                }
-                            });
-                        });
+                    render_tab_strip_pill(ui, tab, is_active, workspace.audio_policy, actions);
                 }
 
                 if ui
@@ -2140,6 +2157,25 @@ fn render_tab_strip(
                     )
                     .on_hover_text(adapter_name);
 
+                    let policy_color = match workspace.audio_policy {
+                        AudioPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
+                        AudioPolicy::AllUnmutedTabs => Color32::from_rgb(110, 231, 183),
+                        AudioPolicy::Muted => Color32::from_rgb(252, 165, 165),
+                    };
+                    if ui
+                        .small_button(
+                            RichText::new(format!("Audio: {}", workspace.audio_policy.label()))
+                                .small()
+                                .color(policy_color),
+                        )
+                        .on_hover_text(
+                            "Cycle multi-tab audio mode (Active Tab -> All Tabs -> Muted). Uses isolated per-tab software volume.",
+                        )
+                        .clicked()
+                    {
+                        actions.cycle_audio_policy = true;
+                    }
+
                     if workspace.keyboard_grabbed {
                         ui.label(
                             RichText::new("GRAB (Ctrl+Alt+Home)")
@@ -2152,7 +2188,106 @@ fn render_tab_strip(
         });
 }
 
-fn format_toolbar_status(meta: &ActiveTabViewMeta) -> String {
+fn render_tab_strip_pill(
+    ui: &mut egui::Ui,
+    tab: &TabModel,
+    is_active: bool,
+    audio_policy: AudioPolicy,
+    actions: &mut UiFrameActions,
+) {
+    let dot_color = match tab.status {
+        TabStatus::Live { .. } => Color32::from_rgb(52, 211, 153),
+        TabStatus::AwaitingCredentials
+        | TabStatus::AwaitingTlsTrust
+        | TabStatus::Connecting
+        | TabStatus::Reconnecting { .. } => Color32::from_rgb(251, 191, 36),
+        TabStatus::Disconnected { .. } => Color32::from_gray(130),
+        TabStatus::Failed { .. } => Color32::from_rgb(248, 113, 113),
+    };
+
+    egui::Frame::new()
+        .fill(if is_active {
+            Color32::from_rgb(37, 99, 235)
+        } else {
+            Color32::from_gray(38)
+        })
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+                if ui
+                    .add(
+                        egui::Label::new(RichText::new(&tab.host.name).color(Color32::WHITE))
+                            .sense(Sense::click()),
+                    )
+                    .clicked()
+                {
+                    actions.activate_tab = Some(tab.id);
+                }
+                if tab.host.audio && tab.muted {
+                    ui.label(
+                        RichText::new("M")
+                            .small()
+                            .color(Color32::from_rgb(252, 165, 165)),
+                    )
+                    .on_hover_text("Tab audio muted");
+                } else if tab.host.audio
+                    && tab.audio_keep_playing
+                    && audio_policy == AudioPolicy::ActiveTabOnly
+                {
+                    ui.label(
+                        RichText::new("BG")
+                            .small()
+                            .color(Color32::from_rgb(110, 231, 183)),
+                    )
+                    .on_hover_text("Background audio enabled for this tab");
+                }
+                if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                    actions.close_tab = Some(tab.id);
+                }
+            });
+        });
+}
+
+fn render_audio_toolbar_controls(
+    ui: &mut egui::Ui,
+    tab: &TabModel,
+    audio_policy: AudioPolicy,
+    actions: &mut UiFrameActions,
+) {
+    if !tab.host.audio {
+        ui.label(RichText::new("Audio Off").small().weak())
+            .on_hover_text("Audio redirection disabled in host settings");
+        return;
+    }
+
+    if audio_policy == AudioPolicy::ActiveTabOnly
+        && !tab.muted
+        && ui
+            .selectable_label(tab.audio_keep_playing, "Keep BG")
+            .on_hover_text("Keep this tab's audio playing when switched to the background")
+            .clicked()
+    {
+        actions.toggle_tab_keep_audio = Some(tab.id);
+    }
+
+    let mute_text = if tab.muted {
+        RichText::new("Muted").color(Color32::from_rgb(252, 165, 165))
+    } else {
+        RichText::new("Audio")
+    };
+    if ui
+        .selectable_label(tab.muted, mute_text)
+        .on_hover_text("Toggle per-tab audio mute (lock-free software gain)")
+        .clicked()
+    {
+        actions.toggle_tab_mute = Some(tab.id);
+    }
+}
+
+fn format_session_status_text(meta: &ActiveTabViewMeta) -> String {
     match &meta.tab.status {
         TabStatus::AwaitingCredentials => "Awaiting sign-in…".to_owned(),
         TabStatus::AwaitingTlsTrust => "Awaiting TLS certificate approval…".to_owned(),
@@ -2193,6 +2328,7 @@ fn format_toolbar_status(meta: &ActiveTabViewMeta) -> String {
 fn render_session_toolbar(
     root_ui: &mut egui::Ui,
     meta: &ActiveTabViewMeta,
+    audio_policy: AudioPolicy,
     keyboard_grabbed: &mut bool,
     actions: &mut UiFrameActions,
 ) {
@@ -2205,7 +2341,7 @@ fn render_session_toolbar(
         )
         .show(root_ui, |ui| {
             ui.horizontal(|ui| {
-                let status_text = format_toolbar_status(meta);
+                let status_text = format_session_status_text(meta);
 
                 ui.label(RichText::new(meta.tab.host.endpoint()).small().strong());
                 ui.separator();
@@ -2250,6 +2386,7 @@ fn render_session_toolbar(
                     {
                         *keyboard_grabbed = !*keyboard_grabbed;
                     }
+                    render_audio_toolbar_controls(ui, &meta.tab, audio_policy, actions);
                     ui.separator();
                     for (label, mode) in [
                         ("1:1", ScaleMode::OneToOne),

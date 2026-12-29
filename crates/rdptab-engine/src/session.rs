@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use ironrdp_client::audio::VolumeMode;
 use ironrdp_client::config::{
     ClipboardType, Config, ConfigBuilder, Destination, SspiBackend,
     TransportKind as IronTransportKind,
@@ -99,6 +100,9 @@ pub struct SessionConnectConfig {
     /// race across tabs). Clipboard redirection is only enabled when both `host.clipboard`
     /// is `true` and a main-thread factory is supplied here.
     pub cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
+    /// Whether this tab's audio stream should start muted before `RdpClient::run()` begins
+    /// (preventing startup audio blips on background or muted tabs; survives reconnects).
+    pub initial_audio_muted: bool,
 }
 
 impl fmt::Debug for SessionConnectConfig {
@@ -117,6 +121,7 @@ impl fmt::Debug for SessionConnectConfig {
                 "has_cliprdr_factory",
                 &self.cliprdr_backend_factory.is_some(),
             )
+            .field("initial_audio_muted", &self.initial_audio_muted)
             .finish_non_exhaustive()
     }
 }
@@ -249,10 +254,42 @@ impl SessionHandle {
         }
     }
 
-    /// Updates local audio playback state (wired for Slice 4 active-tab arbitration).
+    /// Updates live per-session audio playback state lock-free without touching other tabs.
+    ///
+    /// Persists across auto-reconnects, server redirects, and all `IronRDP` audio channels
+    /// while keeping ring-buffer pacing and `WaveConfirm` timing intact.
     pub fn set_audio_enabled(&self, enabled: bool) {
-        if let SessionHandleInner::Demo(tx) = &self.inner {
-            let _ = tx.try_send(SessionCommand::SetAudioEnabled(enabled));
+        match &self.inner {
+            SessionHandleInner::Live(live) => {
+                live.input_sender.set_audio_muted(!enabled);
+            }
+            SessionHandleInner::Demo(tx) => {
+                let _ = tx.try_send(SessionCommand::SetAudioEnabled(enabled));
+            }
+        }
+    }
+
+    /// Returns `true` when this session's audio playback is currently unmuted.
+    pub fn is_audio_enabled(&self) -> bool {
+        match &self.inner {
+            SessionHandleInner::Live(live) => !live.input_sender.is_audio_muted(),
+            SessionHandleInner::Demo(_) => true,
+        }
+    }
+
+    /// Sets per-session software audio gain (`0.0..=1.0`, clamped; `NaN` becomes `0.0`),
+    /// multiplying remote `VolumePdu` updates without affecting other tabs.
+    pub fn set_audio_gain(&self, gain: f32) {
+        if let SessionHandleInner::Live(live) = &self.inner {
+            live.input_sender.set_audio_gain(gain);
+        }
+    }
+
+    /// Returns this session's current host-side software audio gain (`0.0..=1.0`).
+    pub fn audio_gain(&self) -> f32 {
+        match &self.inner {
+            SessionHandleInner::Live(live) => live.input_sender.audio_gain(),
+            SessionHandleInner::Demo(_) => 1.0,
         }
     }
 
@@ -321,6 +358,9 @@ pub fn build_ironrdp_config(
         .with_graphics_pipeline(true)
         .with_parallel_graphics(true)
         .with_sound(connect.host.audio)
+        // Always use per-stream software volume in multi-tab RDPTab so one tab's remote
+        // `VolumePdu` never mutates Windows' process-wide WASAPI `SessionVolume`.
+        .with_audio_volume_mode(VolumeMode::Software)
         .with_clipboard(resolve_clipboard_type(
             connect.host.clipboard,
             connect.cliprdr_backend_factory.is_some(),
@@ -494,6 +534,9 @@ pub fn spawn_live_session(
         client = client.with_auto_reconnect(auto_reconnect_attempts);
     }
     let input_sender = client.input_sender();
+    // Apply initial mute BEFORE `client.run()` starts so background or muted tabs never
+    // emit a startup audio blip, and keep it intact across reconnects/redirects.
+    input_sender.set_audio_muted(connect.initial_audio_muted);
 
     let (resize_tx, resize_rx) = mpsc::channel::<ResizeTarget>(16);
 
@@ -904,6 +947,7 @@ mod tests {
             trust_store_path: None,
             wake_ui: None,
             cliprdr_backend_factory: None,
+            initial_audio_muted: false,
         }
     }
 
@@ -956,7 +1000,11 @@ mod tests {
         assert_eq!(built.connector().desktop_size.width, 1360);
         assert_eq!(built.connector().desktop_size.height, 769);
         assert!(built.connector().support_dyn_vc_gfx_protocol);
-        assert!(matches!(built.channels().clipboard, ClipboardType::Disable));
+        assert_eq!(built.channels().audio.volume_mode, VolumeMode::Software);
+        assert!(matches!(
+            built.channels().clipboard,
+            ClipboardType::Disable
+        ));
     }
 
     #[test]
@@ -1036,9 +1084,21 @@ mod tests {
         }));
         cfg.host.address = "127.0.0.1".to_owned();
         cfg.host.port = port;
+        cfg.initial_audio_muted = true;
 
         let (tx, mut rx) = mpsc::channel(16);
         let handle = spawn_live_session(rt.handle(), TabId(42), cfg, tx).unwrap();
+
+        // Pre-run initial mute and live lock-free gain/mute toggles must take effect immediately.
+        assert!(!handle.is_audio_enabled());
+        handle.set_audio_enabled(true);
+        assert!(handle.is_audio_enabled());
+        handle.set_audio_gain(0.5);
+        assert!((handle.audio_gain() - 0.5).abs() < 0.01);
+        handle.set_audio_gain(f32::NAN);
+        assert!(handle.audio_gain().abs() < f32::EPSILON);
+        handle.set_audio_enabled(false);
+        assert!(!handle.is_audio_enabled());
 
         // Give the TCP connect a brief moment to stall on X.224 read, then cancel immediately.
         std::thread::sleep(std::time::Duration::from_millis(80));

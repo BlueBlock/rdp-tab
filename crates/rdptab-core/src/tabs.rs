@@ -60,7 +60,7 @@ pub enum ClipboardPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioPolicy {
-    /// Only the currently focused tab plays audio (unless individually muted).
+    /// Only the currently focused tab plays audio (unless individually muted or kept playing).
     #[default]
     ActiveTabOnly,
     /// Allow unmuted background tabs to play audio simultaneously.
@@ -69,8 +69,30 @@ pub enum AudioPolicy {
     Muted,
 }
 
+impl AudioPolicy {
+    /// Cycles through global multi-tab audio arbitration modes.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::ActiveTabOnly => Self::AllUnmutedTabs,
+            Self::AllUnmutedTabs => Self::Muted,
+            Self::Muted => Self::ActiveTabOnly,
+        }
+    }
+
+    /// Concise UI label describing this global audio mode.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ActiveTabOnly => "Active Tab",
+            Self::AllUnmutedTabs => "All Tabs",
+            Self::Muted => "Muted",
+        }
+    }
+}
+
 /// State tracked for a single open RDP tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TabModel {
     /// Unique tab identifier.
     pub id: TabId,
@@ -82,6 +104,9 @@ pub struct TabModel {
     pub scale_mode: ScaleMode,
     /// Per-tab audio mute toggle.
     pub muted: bool,
+    /// Keep this tab's audio playing in the background when `audio_policy == ActiveTabOnly`.
+    #[serde(default)]
+    pub audio_keep_playing: bool,
     /// Per-tab clipboard enable toggle.
     pub clipboard_enabled: bool,
     /// Whether this tab is using an RD Gateway transport.
@@ -189,6 +214,7 @@ impl TabWorkspace {
             id,
             scale_mode: host.scale_mode,
             muted: !host.audio,
+            audio_keep_playing: false,
             clipboard_enabled: host.clipboard,
             via_gateway: host.gateway.is_some(),
             host,
@@ -292,7 +318,9 @@ impl TabWorkspace {
             return false;
         }
         match self.audio_policy {
-            AudioPolicy::ActiveTabOnly => self.active_tab == Some(id) && !self.tab_wall_open,
+            AudioPolicy::ActiveTabOnly => {
+                tab.audio_keep_playing || (self.active_tab == Some(id) && !self.tab_wall_open)
+            }
             AudioPolicy::AllUnmutedTabs => true,
             AudioPolicy::Muted => false,
         }
@@ -363,6 +391,31 @@ mod tests {
         ws.tab_wall_open = true;
         assert!(!ws.tab_owns_clipboard(t2));
         assert!(!ws.tab_allows_audio(t2));
+
+        // Explicit per-tab keep-playing override survives backgrounding and Tab Wall,
+        // while explicit per-tab mute and global Muted policy always silence the tab.
+        ws.tab_mut(t1).unwrap().audio_keep_playing = true;
+        assert!(ws.tab_allows_audio(t1));
+        assert!(!ws.tab_allows_audio(t2));
+
+        ws.audio_policy = AudioPolicy::AllUnmutedTabs;
+        assert!(ws.tab_allows_audio(t1));
+        assert!(ws.tab_allows_audio(t2));
+
+        ws.audio_policy = AudioPolicy::Muted;
+        assert!(!ws.tab_allows_audio(t1));
+        assert!(!ws.tab_allows_audio(t2));
+
+        ws.audio_policy = AudioPolicy::ActiveTabOnly;
+        ws.tab_mut(t1).unwrap().muted = true;
+        assert!(!ws.tab_allows_audio(t1));
+    }
+
+    #[test]
+    fn audio_policy_cycles_through_all_modes() {
+        assert_eq!(AudioPolicy::ActiveTabOnly.cycle(), AudioPolicy::AllUnmutedTabs);
+        assert_eq!(AudioPolicy::AllUnmutedTabs.cycle(), AudioPolicy::Muted);
+        assert_eq!(AudioPolicy::Muted.cycle(), AudioPolicy::ActiveTabOnly);
     }
 
     #[test]
