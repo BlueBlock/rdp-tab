@@ -3,8 +3,10 @@
 mod app;
 mod cli;
 mod dialogs;
+mod folders_popover;
 mod fullscreen_bar;
 mod host_dialog;
+mod hyperv_ui;
 mod keymap;
 mod sidebar;
 mod switcher_ui;
@@ -20,7 +22,10 @@ use rdptab_core::{
     scan_rdp_directory_recursive,
 };
 use rdptab_gpu::{GpuProbeResult, probe_gpu};
-use rdptab_platform::{PlatformCapabilities, hosts_library_path, probe_platform};
+use rdptab_platform::{
+    HyperVVmInfo, PlatformCapabilities, discover_hyperv_vms, hosts_library_path,
+    normalize_hyperv_host, probe_platform,
+};
 use serde::Serialize;
 
 use crate::app::{GuiLaunchOptions, run_gui};
@@ -56,6 +61,7 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Commands::Doctor { json }) => run_doctor(json),
         Some(Commands::Hosts { dirs, json }) => run_hosts(&dirs, json),
+        Some(Commands::Hyperv { host, json }) => run_hyperv(host.as_deref(), json),
         Some(Commands::Demo { tabs }) => launch_or_exit(GuiLaunchOptions {
             initial_hosts: Vec::new(),
             demo_tabs: tabs.clamp(1, 12),
@@ -294,4 +300,69 @@ fn run_hosts(dirs: &[PathBuf], as_json: bool) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+#[derive(Debug, Serialize)]
+struct HypervReport {
+    host: String,
+    vms: Vec<HyperVVmInfo>,
+    error: Option<String>,
+}
+
+fn run_hyperv(host: Option<&str>, as_json: bool) -> ExitCode {
+    let normalized = match normalize_hyperv_host(host) {
+        Ok(h) => h,
+        Err(err) => {
+            if as_json {
+                let report = HypervReport {
+                    host: host.unwrap_or("localhost").to_owned(),
+                    vms: Vec::new(),
+                    error: Some(err.to_string()),
+                };
+                if let Ok(out) = serde_json::to_string_pretty(&report) {
+                    println!("{out}");
+                }
+            } else {
+                eprintln!("error: {err}");
+            }
+            return ExitCode::from(2);
+        }
+    };
+
+    let (vms, error, exit_code) = match discover_hyperv_vms(Some(&normalized)) {
+        Ok(vms) => (vms, None, ExitCode::SUCCESS),
+        Err(err) => (Vec::new(), Some(err.to_string()), ExitCode::from(1)),
+    };
+
+    if as_json {
+        let report = HypervReport {
+            host: normalized,
+            vms,
+            error,
+        };
+        match serde_json::to_string_pretty(&report) {
+            Ok(out) => println!("{out}"),
+            Err(err) => {
+                eprintln!("error: failed to serialize Hyper-V JSON: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else if let Some(err) = error {
+        eprintln!("Hyper-V discovery ({normalized}): {err}");
+    } else if vms.is_empty() {
+        println!("No Hyper-V VMs discovered on {normalized}.");
+    } else {
+        println!("Hyper-V VMs on {normalized} ({}):", vms.len());
+        for vm in &vms {
+            println!(
+                "  {:<26} {:<10} enhanced={:<5} guid={}",
+                vm.name,
+                vm.state.label(),
+                vm.enhanced_session_supported,
+                vm.vm_id
+            );
+        }
+    }
+
+    exit_code
 }

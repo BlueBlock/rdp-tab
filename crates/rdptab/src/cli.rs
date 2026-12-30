@@ -31,6 +31,15 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Discover Windows Hyper-V VMs (names, GUIDs, states) via native WMI for `VMConnect` tabs.
+    Hyperv {
+        /// Target Hyper-V host (`localhost` when omitted).
+        #[arg(long)]
+        host: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Launch GUI with synthetic multi-tab dirty-rect GPU demo sessions (offline GPU verification).
     Demo {
         /// Number of synthetic dirty-rect tabs to open on startup.

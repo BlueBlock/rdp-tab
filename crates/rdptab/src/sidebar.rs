@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rdptab_core::{FolderNode, HostEntry, HostLibrary, ImportedRdp, TransportKind};
-use rdptab_platform::{native_folder_picker_available, pick_folder};
+use rdptab_platform::{HyperVVmInfo, HyperVVmState, native_folder_picker_available, pick_folder};
 
+use crate::hyperv_ui::{HyperVDiscoveryState, vm_to_host_entry};
 use crate::watcher::{RdpWatchSnapshot, WatchedFolderState};
 
 /// Mutable UI state owned by the collapsible host sidebar.
@@ -51,15 +52,19 @@ pub struct SidebarActions {
     pub remove_watch_dir: Option<PathBuf>,
     /// Trigger an immediate read-only refresh of watched `.rdp` folders.
     pub refresh_watch_dirs: bool,
+    /// Trigger a Hyper-V WMI scan using `hyperv_state.host_input`.
+    pub refresh_hyperv_vms: bool,
     /// Open the `Ctrl+K` fuzzy Quick Switcher modal.
     pub open_quick_switcher: bool,
 }
 
 /// Renders the left collapsible host sidebar.
+#[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     root_ui: &mut egui::Ui,
     library: &HostLibrary,
     rdp_snapshot: &RdpWatchSnapshot,
+    hyperv_state: &mut HyperVDiscoveryState,
     state: &mut SidebarState,
     owner_hwnd: Option<isize>,
     actions: &mut SidebarActions,
@@ -96,6 +101,17 @@ pub fn render_sidebar(
                         owner_hwnd,
                         actions,
                     );
+                    #[cfg(windows)]
+                    {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        render_hyperv_section(ui, hyperv_state, &state.search_input, actions);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = hyperv_state;
+                    }
                 });
         });
 }
@@ -704,4 +720,163 @@ fn rdp_matches_filter(rdp: &ImportedRdp, query: &str, tag_filter: Option<&str>) 
                 .iter()
                 .any(|t| t.to_ascii_lowercase().contains(eff))
     })
+}
+
+#[cfg(windows)]
+fn render_hyperv_section(
+    ui: &mut egui::Ui,
+    hyperv: &mut HyperVDiscoveryState,
+    search_input: &str,
+    actions: &mut SidebarActions,
+) {
+    let query = search_input.trim().to_ascii_lowercase();
+    let matching: Vec<&HyperVVmInfo> = hyperv
+        .vms
+        .iter()
+        .filter(|vm| {
+            query.is_empty()
+                || vm.name.to_ascii_lowercase().contains(&query)
+                || vm.vm_id.to_ascii_lowercase().contains(&query)
+                || vm.host.to_ascii_lowercase().contains(&query)
+                || vm.state.label().to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+
+    let header_title = if hyperv.last_queried_host.is_some() {
+        format!("Hyper-V VMs ({})", matching.len())
+    } else {
+        "Hyper-V VMs".to_owned()
+    };
+
+    egui::CollapsingHeader::new(RichText::new(header_title).small().strong())
+        .id_salt("sidebar_hyperv_vms")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let edit = ui.add_sized(
+                    Vec2::new((ui.available_width() - 68.0).max(90.0), 22.0),
+                    egui::TextEdit::singleline(&mut hyperv.host_input).hint_text("localhost"),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui
+                    .add_enabled(!hyperv.loading, egui::Button::new("Scan").small())
+                    .on_hover_text("Discover Hyper-V VMs via native Windows WMI")
+                    .clicked()
+                    || (enter && !hyperv.loading)
+                {
+                    actions.refresh_hyperv_vms = true;
+                }
+            });
+            ui.add_space(4.0);
+
+            if hyperv.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Querying Hyper-V WMI…").small().weak());
+                });
+                return;
+            }
+
+            if let Some(err) = hyperv.error.as_deref() {
+                ui.label(
+                    RichText::new(err)
+                        .small()
+                        .color(Color32::from_rgb(251, 191, 36)),
+                );
+                return;
+            }
+
+            if hyperv.last_queried_host.is_none() {
+                ui.label(
+                    RichText::new("Click Scan to discover local or remote Hyper-V VMs (port 2179).")
+                        .small()
+                        .weak(),
+                );
+                return;
+            }
+
+            if matching.is_empty() {
+                let msg = if hyperv.vms.is_empty() {
+                    "No Hyper-V VMs found on this host."
+                } else {
+                    "No discovered VMs match filter."
+                };
+                ui.label(RichText::new(msg).small().weak());
+                return;
+            }
+
+            for vm in matching {
+                render_hyperv_vm_row(ui, vm, actions);
+            }
+        });
+}
+
+#[cfg(windows)]
+fn render_hyperv_vm_row(ui: &mut egui::Ui, vm: &HyperVVmInfo, actions: &mut SidebarActions) {
+    let dot_color = match vm.state {
+        HyperVVmState::Running => Color32::from_rgb(52, 211, 153),
+        HyperVVmState::Starting | HyperVVmState::Stopping | HyperVVmState::Paused => {
+            Color32::from_rgb(251, 191, 36)
+        }
+        HyperVVmState::Off | HyperVVmState::Saved | HyperVVmState::Other(_) => {
+            Color32::from_gray(130)
+        }
+    };
+
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(88, 28, 135, 65))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let btn_w = (ui.available_width() - 44.0).max(80.0);
+                ui.vertical(|ui| {
+                    ui.set_width(btn_w);
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, dot_color);
+                        let resp = ui
+                            .add(
+                                egui::Button::new(RichText::new(&vm.name).color(Color32::WHITE))
+                                    .frame(false),
+                            )
+                            .on_hover_text(format!(
+                                "Connect via VMConnect ({}:2179)\nGUID: {}",
+                                vm.host, vm.vm_id
+                            ));
+                        if resp.clicked() {
+                            actions.connect_host = Some(vm_to_host_entry(vm));
+                        }
+                        if vm.enhanced_session_supported {
+                            ui.label(
+                                RichText::new("Enh")
+                                    .small()
+                                    .color(Color32::from_rgb(196, 181, 253)),
+                            )
+                            .on_hover_text("Enhanced Session Mode available");
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!("{} · {}", vm.state.label(), vm.host))
+                            .small()
+                            .weak(),
+                    );
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("+Lib")
+                        .on_hover_text("Save this Hyper-V VM into hosts.toml")
+                        .clicked()
+                    {
+                        actions.open_add_host = Some(AddHostRequest::Prefilled(Box::new(
+                            vm_to_host_entry(vm),
+                        )));
+                    }
+                });
+            });
+        });
+    ui.add_space(3.0);
 }

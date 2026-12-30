@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Margin, Rect, RichText, Sense, Vec2};
 use egui_wgpu::Renderer as EguiWgpuRenderer;
@@ -22,8 +22,8 @@ use rdptab_core::{
 use rdptab_engine::{
     AutoReconnectResponder, ClipboardBridge, ClipboardSyncPolicy, InputOp, PointerBitmap,
     RemotePointer, SessionConnectConfig, SessionCredentials, SessionEvent, SessionHandle,
-    TabClipboard, TabInputState, TlsTrustDecision, arbitrate_tab_clipboards, spawn_demo_session,
-    spawn_live_session, to_native_sync_policy,
+    SharedFolderEntry, TabClipboard, TabInputState, TlsTrustDecision, arbitrate_tab_clipboards,
+    spawn_demo_session, spawn_live_session, to_native_sync_policy,
 };
 use rdptab_gpu::{DesktopBlitCallback, DesktopGpuResources, preferred_backends};
 use rdptab_platform::{
@@ -44,10 +44,14 @@ use winit::window::{
 };
 
 use crate::dialogs::{AuthDialogOutcome, AuthDialogState, TlsDialogState};
+use crate::folders_popover::{
+    FoldersPopoverActions, FoldersPopoverState, render_folders_popover,
+};
 use crate::fullscreen_bar::{
     FullscreenBarActions, FullscreenMiniBarState, render_fullscreen_mini_bar,
 };
 use crate::host_dialog::{HostEditorDialogState, HostEditorOutcome};
+use crate::hyperv_ui::HyperVDiscoveryState;
 use crate::keymap::{
     LocalModifierTracker, compute_viewport_draw_rect, keyboard_ops, map_local_chord_key,
     modifier_ops, mouse_button_op, wheel_ops, window_pos_to_remote,
@@ -253,7 +257,23 @@ fn try_create_surface_and_adapter(
 struct PendingAutoReconnect {
     attempt: u32,
     max_attempts: u32,
+    auto_proceed_at: Instant,
     responder: AutoReconnectResponder,
+}
+
+#[derive(Clone, Copy)]
+struct PendingReconnectView {
+    attempt: u32,
+    max_attempts: u32,
+    remaining_secs: u64,
+}
+
+const fn auto_reconnect_backoff(attempt: u32) -> Duration {
+    if attempt <= 1 {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(5)
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +362,8 @@ struct RdpTabApp {
     tls_queue: VecDeque<TlsDialogState>,
     host_dialog: Option<HostEditorDialogState>,
     quick_switcher: Option<QuickSwitcherState>,
+    folders_popover: FoldersPopoverState,
+    hyperv_state: HyperVDiscoveryState,
     tab_wall_state: TabWallState,
     fullscreen_bar: FullscreenMiniBarState,
     active_draw_rect: Option<Rect>,
@@ -434,6 +456,8 @@ impl RdpTabApp {
             tls_queue: VecDeque::new(),
             host_dialog: None,
             quick_switcher: None,
+            folders_popover: FoldersPopoverState::default(),
+            hyperv_state: HyperVDiscoveryState::default(),
             tab_wall_state: TabWallState::default(),
             fullscreen_bar: FullscreenMiniBarState::default(),
             active_draw_rect: None,
@@ -449,6 +473,7 @@ impl RdpTabApp {
             || self.tls_dialog.is_some()
             || self.host_dialog.is_some()
             || self.quick_switcher.is_some()
+            || self.folders_popover.open_for_tab.is_some()
     }
 
     fn owner_hwnd(&self) -> Option<isize> {
@@ -1094,6 +1119,7 @@ impl RdpTabApp {
         self.auth_dialog = None;
         self.host_dialog = None;
         self.quick_switcher = None;
+        self.folders_popover.close();
         for (_, mut rt) in self.tab_runtimes.drain() {
             rt.pending_reconnect = None;
             if let Some(handle) = rt.handle.take() {
@@ -1117,6 +1143,9 @@ impl RdpTabApp {
         let mut processed = 0usize;
         if let Some(snapshot) = self.rdp_watcher.poll_latest() {
             self.rdp_snapshot = snapshot;
+            processed += 1;
+        }
+        if self.hyperv_state.poll() {
             processed += 1;
         }
         while processed < MAX_EVENTS_PER_DRAIN {
@@ -1313,6 +1342,7 @@ impl RdpTabApp {
                     rt.pending_reconnect = Some(PendingAutoReconnect {
                         attempt,
                         max_attempts,
+                        auto_proceed_at: Instant::now() + auto_reconnect_backoff(attempt),
                         responder,
                     });
                 }
@@ -1645,11 +1675,96 @@ impl RdpTabApp {
             self.rdp_watcher.request_refresh();
             needs_redraw = true;
         }
+        if sidebar.refresh_hyperv_vms {
+            self.hyperv_state
+                .request_refresh(None, Arc::clone(&self.wake_cb));
+            needs_redraw = true;
+        }
         if sidebar.open_quick_switcher {
             self.open_quick_switcher();
             needs_redraw = true;
         }
         needs_redraw
+    }
+
+    fn apply_folders_popover_actions(&mut self, folders: FoldersPopoverActions) -> bool {
+        let mut needs_redraw = false;
+        if let Some((tab_id, path, read_only)) = folders.add_folder {
+            if let Some(handle) = self
+                .tab_runtimes
+                .get(&tab_id)
+                .and_then(|rt| rt.handle.as_ref())
+            {
+                match handle.add_shared_folder(&path, read_only) {
+                    Ok(_) => {
+                        self.folders_popover.path_input.clear();
+                        self.folders_popover.error_banner = None;
+                    }
+                    Err(err) => {
+                        self.folders_popover.error_banner = Some(err.to_string());
+                    }
+                }
+            } else {
+                self.folders_popover.error_banner =
+                    Some("Tab does not have an active session handle.".to_owned());
+            }
+            needs_redraw = true;
+        }
+        if let Some((tab_id, device_id)) = folders.remove_folder {
+            if let Some(handle) = self
+                .tab_runtimes
+                .get(&tab_id)
+                .and_then(|rt| rt.handle.as_ref())
+            {
+                match handle.remove_shared_folder(device_id) {
+                    Ok(_) => {
+                        self.folders_popover.error_banner = None;
+                    }
+                    Err(err) => {
+                        self.folders_popover.error_banner = Some(err.to_string());
+                    }
+                }
+            }
+            needs_redraw = true;
+        }
+        needs_redraw
+    }
+
+    /// Advances any pending auto-reconnect countdowns and fires `responder.allow()` when ready.
+    ///
+    /// Returns `(triggered_any, next_tick_deadline)` so the event loop wakes cleanly once per second.
+    fn tick_auto_reconnects(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        let mut ready_ids = Vec::new();
+        let mut next_deadline: Option<Instant> = None;
+
+        for (&tab_id, rt) in &self.tab_runtimes {
+            if let Some(pending) = &rt.pending_reconnect {
+                if now >= pending.auto_proceed_at {
+                    ready_ids.push(tab_id);
+                } else {
+                    let tick_at = (now + Duration::from_secs(1)).min(pending.auto_proceed_at);
+                    next_deadline = Some(match next_deadline {
+                        Some(cur) => cur.min(tick_at),
+                        None => tick_at,
+                    });
+                }
+            }
+        }
+
+        let triggered = !ready_ids.is_empty();
+        for tab_id in ready_ids {
+            if let Some(rt) = self.tab_runtimes.get_mut(&tab_id)
+                && let Some(pending) = rt.pending_reconnect.take()
+            {
+                rt.status_note = Some(format!(
+                    "Auto-reconnecting (attempt {}/{})…",
+                    pending.attempt, pending.max_attempts
+                ));
+                pending.responder.allow();
+            }
+        }
+
+        (triggered, next_deadline)
     }
 
     fn apply_tab_wall_actions(&mut self, wall: TabWallActions) -> bool {
@@ -1786,6 +1901,11 @@ impl RdpTabApp {
             self.cycle_tab_clipboard_direction(tab_id);
             needs_redraw = true;
         }
+        if let Some(tab_id) = actions.toggle_folders_popover {
+            self.release_active_tab_inputs();
+            self.folders_popover.toggle(tab_id);
+            needs_redraw = true;
+        }
         if let Some((tab_id, mode)) = actions.set_scale_mode
             && let Some(tab) = self.workspace.tab_mut(tab_id)
         {
@@ -1832,11 +1952,25 @@ impl RdpTabApp {
         let drain = self.drain_session_events();
         self.poll_tab_clipboards();
         let now = Instant::now();
+        let (_, reconnect_deadline) = self.tick_auto_reconnects(now);
+        if self.workspace.fullscreen || self.workspace.tab_wall_open {
+            self.folders_popover.close();
+        } else {
+            self.folders_popover
+                .sync_active_tab(self.workspace.active_tab_id());
+        }
         let fs_hide_deadline = if self.workspace.fullscreen {
             self.fullscreen_bar.tick(now)
         } else {
             None
         };
+        let mut combined_deadline = fs_hide_deadline;
+        if let Some(dl) = reconnect_deadline {
+            combined_deadline = Some(match combined_deadline {
+                Some(cur) => cur.min(dl),
+                None => dl,
+            });
+        }
 
         let owner_hwnd = self.owner_hwnd();
         let switcher_candidates = if self.quick_switcher.is_some() {
@@ -1859,17 +1993,28 @@ impl RdpTabApp {
         let adapter_name = gpu.adapter_name.clone();
         let mut actions = UiFrameActions::default();
         let mut sidebar_actions = SidebarActions::default();
+        let mut folders_actions = FoldersPopoverActions::default();
         let mut tab_wall_actions = TabWallActions::default();
         let mut fs_bar_actions = FullscreenBarActions::default();
         let mut auth_outcome = None;
         let mut tls_decision = None;
         let mut host_outcome = None;
+        let mut discover_hyperv_host = None;
         let mut switcher_action = None;
         let mut new_draw_rect = None;
         let mut new_avail_rect = None;
 
         #[allow(clippy::cast_possible_truncation)]
         let ppp = window.scale_factor() as f32;
+
+        let folder_counts: HashMap<TabId, usize> = self
+            .tab_runtimes
+            .iter()
+            .filter_map(|(&id, rt)| {
+                let count = rt.handle.as_ref()?.shared_folder_count();
+                (count > 0).then_some((id, count))
+            })
+            .collect();
 
         let active_meta = self.workspace.active_tab_id().and_then(|id| {
             let tab = self.workspace.tab(id)?;
@@ -1882,9 +2027,17 @@ impl RdpTabApp {
                     .is_some_and(SessionHandle::is_live),
                 auth: rt.map_or_else(TabAuthMeta::default, |r| r.auth),
                 status_note: rt.and_then(|r| r.status_note.clone()),
-                pending_reconnect: rt
-                    .and_then(|r| r.pending_reconnect.as_ref())
-                    .map(|p| (p.attempt, p.max_attempts)),
+                pending_reconnect: rt.and_then(|r| r.pending_reconnect.as_ref()).map(|p| {
+                    let rem = p.auto_proceed_at.saturating_duration_since(now);
+                    PendingReconnectView {
+                        attempt: p.attempt,
+                        max_attempts: p.max_attempts,
+                        remaining_secs: rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0)),
+                    }
+                }),
+                shared_folders: rt
+                    .and_then(|r| r.handle.as_ref())
+                    .map_or_else(Vec::new, SessionHandle::shared_folders),
                 has_saved_creds: rt.is_some_and(|r| r.auth.saved_cred != SavedCredStatus::None),
             })
         });
@@ -1907,6 +2060,7 @@ impl RdpTabApp {
                             .and_then(|r| r.handle.as_ref())
                             .is_some_and(SessionHandle::is_live),
                         is_active: active_id == Some(tab.id),
+                        shared_folder_count: folder_counts.get(&tab.id).copied().unwrap_or(0),
                         status_note: rt.and_then(|r| r.status_note.clone()),
                     }
                 })
@@ -1925,6 +2079,7 @@ impl RdpTabApp {
                     root_ui,
                     &mut self.sidebar_open,
                     &self.workspace,
+                    &folder_counts,
                     &backend_label,
                     &adapter_name,
                     &mut actions,
@@ -1940,6 +2095,7 @@ impl RdpTabApp {
                     meta,
                     self.workspace.audio_policy,
                     self.workspace.clipboard_policy,
+                    self.folders_popover.open_for_tab == Some(meta.tab.id),
                     &mut self.workspace.keyboard_grabbed,
                     &mut actions,
                 );
@@ -1950,6 +2106,7 @@ impl RdpTabApp {
                     root_ui,
                     &self.library,
                     &self.rdp_snapshot,
+                    &mut self.hyperv_state,
                     &mut self.sidebar_state,
                     owner_hwnd,
                     &mut sidebar_actions,
@@ -1972,6 +2129,22 @@ impl RdpTabApp {
             new_avail_rect = avail;
             new_draw_rect = draw;
 
+            if !self.workspace.fullscreen
+                && !self.workspace.tab_wall_open
+                && let Some(meta) = &active_meta
+            {
+                render_folders_popover(
+                    root_ui.ctx(),
+                    meta.tab.id,
+                    &meta.tab.host.name,
+                    meta.is_live_session,
+                    &meta.shared_folders,
+                    owner_hwnd,
+                    &mut self.folders_popover,
+                    &mut folders_actions,
+                );
+            }
+
             if self.workspace.fullscreen && !self.workspace.tab_wall_open {
                 render_fullscreen_mini_bar(
                     root_ui.ctx(),
@@ -1993,7 +2166,12 @@ impl RdpTabApp {
                 tls_decision = tls.show(root_ui.ctx());
             }
             if let Some(host_dlg) = self.host_dialog.as_mut() {
-                host_outcome = host_dlg.show(root_ui.ctx(), owner_hwnd);
+                host_outcome = host_dlg.show(
+                    root_ui.ctx(),
+                    owner_hwnd,
+                    &self.hyperv_state,
+                    &mut discover_hyperv_host,
+                );
             }
             if let (Some(switcher), Some(cands)) =
                 (self.quick_switcher.as_mut(), switcher_candidates.as_deref())
@@ -2033,8 +2211,8 @@ impl RdpTabApp {
         self.unflushed_frame_uploads = 0;
 
         // Schedule next wake if more session events are queued, egui requested a repaint,
-        // or the fullscreen mini-bar has a pending auto-hide deadline.
-        let mut next_deadline = fs_hide_deadline;
+        // or the fullscreen mini-bar / auto-reconnect countdown has a pending deadline.
+        let mut next_deadline = combined_deadline;
         if drain.hit_limit {
             window.request_redraw();
         } else if let Some(root_vp) = viewport_output.get(&egui::ViewportId::ROOT) {
@@ -2074,6 +2252,11 @@ impl RdpTabApp {
             self.promote_next_tls_dialog();
             redraw = true;
         }
+        if let Some(host) = discover_hyperv_host {
+            self.hyperv_state
+                .request_refresh(Some(&host), Arc::clone(&self.wake_cb));
+            redraw = true;
+        }
         if let Some(outcome) = host_outcome {
             self.apply_host_dialog_outcome(outcome);
             redraw = true;
@@ -2085,6 +2268,7 @@ impl RdpTabApp {
 
         redraw |= self.apply_ui_actions(actions);
         redraw |= self.apply_sidebar_actions(sidebar_actions);
+        redraw |= self.apply_folders_popover_actions(folders_actions);
         redraw |= self.apply_tab_wall_actions(tab_wall_actions);
         redraw |= self.apply_fullscreen_bar_actions(fs_bar_actions);
         if redraw {
@@ -2246,7 +2430,8 @@ struct ActiveTabViewMeta {
     is_live_session: bool,
     auth: TabAuthMeta,
     status_note: Option<String>,
-    pending_reconnect: Option<(u32, u32)>,
+    pending_reconnect: Option<PendingReconnectView>,
+    shared_folders: Vec<SharedFolderEntry>,
     has_saved_creds: bool,
 }
 
@@ -2265,6 +2450,7 @@ struct UiFrameActions {
     toggle_tab_keep_audio: Option<TabId>,
     toggle_tab_clipboard: Option<TabId>,
     cycle_tab_clipboard_dir: Option<TabId>,
+    toggle_folders_popover: Option<TabId>,
     set_scale_mode: Option<(TabId, ScaleMode)>,
     send_ctrl_alt_del: Option<TabId>,
     reconnect_tab: Option<(TabId, bool)>,
@@ -2276,6 +2462,7 @@ fn render_tab_strip(
     root_ui: &mut egui::Ui,
     sidebar_open: &mut bool,
     workspace: &TabWorkspace,
+    folder_counts: &HashMap<TabId, usize>,
     backend_label: &str,
     adapter_name: &str,
     actions: &mut UiFrameActions,
@@ -2310,7 +2497,15 @@ fn render_tab_strip(
                 let active_id = workspace.active_tab_id();
                 for tab in workspace.tabs() {
                     let is_active = !workspace.tab_wall_open && active_id == Some(tab.id);
-                    render_tab_strip_pill(ui, tab, is_active, workspace.audio_policy, actions);
+                    let shared_count = folder_counts.get(&tab.id).copied().unwrap_or(0);
+                    render_tab_strip_pill(
+                        ui,
+                        tab,
+                        is_active,
+                        workspace.audio_policy,
+                        shared_count,
+                        actions,
+                    );
                 }
 
                 if ui
@@ -2383,6 +2578,7 @@ fn render_tab_strip_pill(
     tab: &TabModel,
     is_active: bool,
     audio_policy: AudioPolicy,
+    shared_folder_count: usize,
     actions: &mut UiFrameActions,
 ) {
     let dot_color = match tab.status {
@@ -2433,6 +2629,35 @@ fn render_tab_strip_pill(
                             .color(Color32::from_rgb(110, 231, 183)),
                     )
                     .on_hover_text("Background audio enabled for this tab");
+                }
+                if tab.via_gateway {
+                    ui.label(
+                        RichText::new("GW")
+                            .small()
+                            .color(Color32::from_rgb(103, 232, 249)),
+                    )
+                    .on_hover_text(
+                        tab.host
+                            .gateway
+                            .as_deref()
+                            .map_or_else(|| "Via RD Gateway".to_owned(), |g| format!("Via RD Gateway: {g}")),
+                    );
+                }
+                if matches!(tab.host.transport, TransportKind::HyperVVmConnect { .. }) {
+                    ui.label(
+                        RichText::new("HV")
+                            .small()
+                            .color(Color32::from_rgb(196, 181, 253)),
+                    )
+                    .on_hover_text("Hyper-V VMConnect session");
+                }
+                if shared_folder_count > 0 {
+                    ui.label(
+                        RichText::new(format!("F:{shared_folder_count}"))
+                            .small()
+                            .color(Color32::from_rgb(251, 191, 36)),
+                    )
+                    .on_hover_text(format!("{shared_folder_count} local folder(s) shared via RDPDR"));
                 }
                 if tab.host.clipboard && !tab.clipboard_enabled {
                     ui.label(
@@ -2508,7 +2733,21 @@ fn format_session_status_text(meta: &ActiveTabViewMeta) -> String {
                 parts.push("TLS".to_owned());
             }
             if meta.tab.via_gateway {
-                parts.push("Gateway".to_owned());
+                let gw_label = match meta.tab.host.gateway.as_deref() {
+                    Some(gw) => format!("Gateway ({gw})"),
+                    None => "Gateway".to_owned(),
+                };
+                parts.push(gw_label);
+            }
+            if let TransportKind::HyperVVmConnect { enhanced_mode, .. } = &meta.tab.host.transport {
+                parts.push(if *enhanced_mode {
+                    "VMConnect (Enhanced)".to_owned()
+                } else {
+                    "VMConnect (Basic)".to_owned()
+                });
+            }
+            if !meta.shared_folders.is_empty() {
+                parts.push(format!("{} folder(s)", meta.shared_folders.len()));
             }
             if !meta.is_live_session {
                 parts.push("Demo".to_owned());
@@ -2570,6 +2809,7 @@ fn render_session_toolbar(
     meta: &ActiveTabViewMeta,
     audio_policy: AudioPolicy,
     clipboard_policy: ClipboardPolicy,
+    folders_popover_open: bool,
     keyboard_grabbed: &mut bool,
     actions: &mut UiFrameActions,
 ) {
@@ -2628,6 +2868,23 @@ fn render_session_toolbar(
                         *keyboard_grabbed = !*keyboard_grabbed;
                     }
                     render_audio_toolbar_controls(ui, &meta.tab, audio_policy, actions);
+                    ui.separator();
+                    let folder_count = meta.shared_folders.len();
+                    let folder_label = if folder_count == 0 {
+                        RichText::new("Folders")
+                    } else {
+                        RichText::new(format!("Folders ({folder_count})"))
+                            .color(Color32::from_rgb(251, 191, 36))
+                    };
+                    if ui
+                        .selectable_label(folders_popover_open || folder_count > 0, folder_label)
+                        .on_hover_text(
+                            "Explicit opt-in & live hot-plug folder sharing (MS-RDPEFS \\\\tsclient)",
+                        )
+                        .clicked()
+                    {
+                        actions.toggle_folders_popover = Some(tab_id);
+                    }
                     ui.separator();
                     render_clipboard_toolbar_controls(ui, &meta.tab, clipboard_policy, actions);
                     ui.separator();
@@ -2718,8 +2975,7 @@ fn render_central_area(
 fn render_auto_reconnect_banner(
     ui: &mut egui::Ui,
     active_id: TabId,
-    attempt: u32,
-    max_attempts: u32,
+    pending: PendingReconnectView,
     actions: &mut UiFrameActions,
 ) {
     egui::Frame::new()
@@ -2729,11 +2985,12 @@ fn render_auto_reconnect_banner(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Session interrupted — auto-reconnect attempt {attempt}/{max_attempts}"
+                        "Session interrupted — auto-reconnecting (attempt {}/{}) in {}s…",
+                        pending.attempt, pending.max_attempts, pending.remaining_secs
                     ))
                     .color(Color32::WHITE),
                 );
-                if ui.button("Continue Reconnect").clicked() {
+                if ui.button("Retry Now").clicked() {
                     actions.auto_reconnect_decision = Some((active_id, true));
                 }
                 if ui.button("Cancel").clicked() {
@@ -2751,8 +3008,8 @@ fn render_active_tab_body(
 ) -> (Option<Rect>, Option<Rect>) {
     let active_id = meta.tab.id;
 
-    if let Some((attempt, max_attempts)) = meta.pending_reconnect {
-        render_auto_reconnect_banner(ui, active_id, attempt, max_attempts, actions);
+    if let Some(pending) = meta.pending_reconnect {
+        render_auto_reconnect_banner(ui, active_id, pending, actions);
     }
 
     match &meta.tab.status {
@@ -3073,6 +3330,16 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_tab_clipboards();
+        let (reconnected, reconnect_deadline) = self.tick_auto_reconnects(Instant::now());
+        if reconnected && let Some(win) = &self.window {
+            win.request_redraw();
+        } else if let Some(deadline) = reconnect_deadline {
+            match event_loop.control_flow() {
+                ControlFlow::Poll => {}
+                ControlFlow::WaitUntil(cur) if cur <= deadline => {}
+                _ => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            }
+        }
         #[cfg(target_os = "macos")]
         if self.tab_runtimes.values().any(|rt| rt.clipboard.is_some())
             && let Some(poll_deadline) =

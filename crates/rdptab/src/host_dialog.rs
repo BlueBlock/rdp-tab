@@ -10,6 +10,8 @@ use rdptab_core::{
 };
 use rdptab_platform::{native_folder_picker_available, pick_folder};
 
+use crate::hyperv_ui::HyperVDiscoveryState;
+
 /// Whether the host editor modal is creating a new host or modifying an existing one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEditorMode {
@@ -246,6 +248,8 @@ impl HostEditorDialogState {
         &mut self,
         ctx: &egui::Context,
         owner_hwnd: Option<isize>,
+        hyperv: &HyperVDiscoveryState,
+        discover_hyperv_host: &mut Option<String>,
     ) -> Option<HostEditorOutcome> {
         let mut outcome = None;
         let title = match &self.mode {
@@ -271,7 +275,7 @@ impl HostEditorDialogState {
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
-                        self.render_auth_and_display(ui);
+                        self.render_auth_and_display(ui, hyperv, discover_hyperv_host);
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
@@ -383,7 +387,13 @@ impl HostEditorDialogState {
             });
     }
 
-    fn render_auth_and_display(&mut self, ui: &mut egui::Ui) {
+    #[allow(clippy::too_many_lines)]
+    fn render_auth_and_display(
+        &mut self,
+        ui: &mut egui::Ui,
+        hyperv: &HyperVDiscoveryState,
+        discover_hyperv_host: &mut Option<String>,
+    ) {
         egui::Grid::new("host_editor_opts_grid")
             .num_columns(2)
             .spacing(Vec2::new(12.0, 8.0))
@@ -434,12 +444,79 @@ impl HostEditorDialogState {
                 if self.is_vmconnect {
                     ui.label("Hyper-V VM GUID:");
                     ui.vertical(|ui| {
-                        ui.add_sized(
-                            Vec2::new(350.0, 24.0),
-                            egui::TextEdit::singleline(&mut self.vm_id)
-                                .hint_text("11111111-2222-3333-4444-555555555555"),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                Vec2::new(248.0, 24.0),
+                                egui::TextEdit::singleline(&mut self.vm_id)
+                                    .hint_text("11111111-2222-3333-4444-555555555555"),
+                            );
+                            #[cfg(windows)]
+                            {
+                                let target_host = if self.address.trim().is_empty() {
+                                    "localhost".to_owned()
+                                } else {
+                                    self.address.trim().to_owned()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !hyperv.loading,
+                                        egui::Button::new(if hyperv.loading {
+                                            "Scanning…"
+                                        } else {
+                                            "Discover VMs"
+                                        }),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Query Hyper-V VMs on `{target_host}` via native WMI"
+                                    ))
+                                    .clicked()
+                                {
+                                    *discover_hyperv_host = Some(target_host);
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = (hyperv, discover_hyperv_host);
+                            }
+                        });
                         ui.checkbox(&mut self.vm_enhanced, "Request Enhanced Session mode");
+
+                        #[cfg(windows)]
+                        {
+                            if let Some(err) = hyperv.error.as_deref() {
+                                ui.label(
+                                    RichText::new(err)
+                                        .small()
+                                        .color(Color32::from_rgb(251, 191, 36)),
+                                );
+                            } else if !hyperv.vms.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                    for vm in &hyperv.vms {
+                                        let label =
+                                            format!("{} ({})", vm.name, vm.state.label());
+                                        let selected = self
+                                            .vm_id
+                                            .trim()
+                                            .eq_ignore_ascii_case(&vm.vm_id);
+                                        if ui
+                                            .selectable_label(selected, RichText::new(label).small())
+                                            .on_hover_text(&vm.vm_id)
+                                            .clicked()
+                                        {
+                                            self.vm_id.clone_from(&vm.vm_id);
+                                            self.vm_enhanced = vm.enhanced_session_supported;
+                                            if self.name.trim().is_empty() {
+                                                self.name.clone_from(&vm.name);
+                                            }
+                                            if self.address.trim().is_empty() {
+                                                self.address.clone_from(&vm.host);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
                     });
                     ui.end_row();
                 }

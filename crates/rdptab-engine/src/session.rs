@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::error::Error as _;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -27,6 +27,7 @@ use tracing::{debug, info, warn};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::clipboard::{ClipboardAttachment, ClipboardProxySlot};
+use crate::rdpdr::{FolderShareController, FolderShareError, SharedFolderEntry};
 
 use crate::frame::{
     AutoReconnectResponder, DesktopFrameUpdate, DirtyRect, PointerBitmap, RemotePointer,
@@ -145,6 +146,7 @@ struct LiveSessionHandle {
     cancelled: Arc<AtomicBool>,
     graceful_close_requested: Arc<AtomicBool>,
     clipboard_proxy: Option<ClipboardProxySlot>,
+    folder_shares: FolderShareController,
 }
 
 /// Control handle for either a live `IronRDP` session or a synthetic Slice 1 demo session.
@@ -156,13 +158,20 @@ pub struct SessionHandle {
 #[derive(Clone, Debug)]
 enum SessionHandleInner {
     Live(LiveSessionHandle),
-    Demo(mpsc::Sender<SessionCommand>),
+    Demo {
+        cmd_tx: mpsc::Sender<SessionCommand>,
+        folder_shares: FolderShareController,
+    },
 }
 
 impl SessionHandle {
     pub(crate) fn from_demo(cmd_tx: mpsc::Sender<SessionCommand>) -> Self {
+        let (folder_shares, _) = FolderShareController::from_host_folders(&[], None, true);
         Self {
-            inner: SessionHandleInner::Demo(cmd_tx),
+            inner: SessionHandleInner::Demo {
+                cmd_tx,
+                folder_shares,
+            },
         }
     }
 
@@ -193,7 +202,7 @@ impl SessionHandle {
                 }
                 true
             }
-            SessionHandleInner::Demo(_) => true,
+            SessionHandleInner::Demo { .. } => true,
         }
     }
 
@@ -212,7 +221,7 @@ impl SessionHandle {
                 }
                 true
             }
-            SessionHandleInner::Demo(_) => true,
+            SessionHandleInner::Demo { .. } => true,
         }
     }
 
@@ -225,7 +234,7 @@ impl SessionHandle {
                     TabInputState::ctrl_alt_del_sequence(),
                 ))
                 .is_ok(),
-            SessionHandleInner::Demo(_) => false,
+            SessionHandleInner::Demo { .. } => false,
         }
     }
 
@@ -236,8 +245,8 @@ impl SessionHandle {
             SessionHandleInner::Live(live) => {
                 let _ = live.resize_tx.try_send(target);
             }
-            SessionHandleInner::Demo(tx) => {
-                let _ = tx.try_send(SessionCommand::Resize {
+            SessionHandleInner::Demo { cmd_tx, .. } => {
+                let _ = cmd_tx.try_send(SessionCommand::Resize {
                     width: target.width,
                     height: target.height,
                 });
@@ -247,8 +256,8 @@ impl SessionHandle {
 
     /// Updates local clipboard sync state (wired for Slice 4 active-tab arbitration).
     pub fn set_clipboard_active(&self, active: bool) {
-        if let SessionHandleInner::Demo(tx) = &self.inner {
-            let _ = tx.try_send(SessionCommand::SetClipboardActive(active));
+        if let SessionHandleInner::Demo { cmd_tx, .. } = &self.inner {
+            let _ = cmd_tx.try_send(SessionCommand::SetClipboardActive(active));
         }
     }
 
@@ -261,8 +270,8 @@ impl SessionHandle {
             SessionHandleInner::Live(live) => {
                 live.input_sender.set_audio_muted(!enabled);
             }
-            SessionHandleInner::Demo(tx) => {
-                let _ = tx.try_send(SessionCommand::SetAudioEnabled(enabled));
+            SessionHandleInner::Demo { cmd_tx, .. } => {
+                let _ = cmd_tx.try_send(SessionCommand::SetAudioEnabled(enabled));
             }
         }
     }
@@ -271,7 +280,7 @@ impl SessionHandle {
     pub fn is_audio_enabled(&self) -> bool {
         match &self.inner {
             SessionHandleInner::Live(live) => !live.input_sender.is_audio_muted(),
-            SessionHandleInner::Demo(_) => true,
+            SessionHandleInner::Demo { .. } => true,
         }
     }
 
@@ -287,7 +296,56 @@ impl SessionHandle {
     pub fn audio_gain(&self) -> f32 {
         match &self.inner {
             SessionHandleInner::Live(live) => live.input_sender.audio_gain(),
-            SessionHandleInner::Demo(_) => 1.0,
+            SessionHandleInner::Demo { .. } => 1.0,
+        }
+    }
+
+    /// Returns a snapshot of every explicitly redirected local folder for this session.
+    pub fn shared_folders(&self) -> Vec<SharedFolderEntry> {
+        match &self.inner {
+            SessionHandleInner::Live(live) => live.folder_shares.list(),
+            SessionHandleInner::Demo { folder_shares, .. } => folder_shares.list(),
+        }
+    }
+
+    /// Returns the number of currently shared local folders for this session.
+    pub fn shared_folder_count(&self) -> usize {
+        match &self.inner {
+            SessionHandleInner::Live(live) => live.folder_shares.count(),
+            SessionHandleInner::Demo { folder_shares, .. } => folder_shares.count(),
+        }
+    }
+
+    /// Explicitly shares and live hot-plugs a local folder into this session (`\\tsclient\<name>`).
+    pub fn add_shared_folder(
+        &self,
+        path: &Path,
+        read_only: bool,
+    ) -> Result<SharedFolderEntry, FolderShareError> {
+        match &self.inner {
+            SessionHandleInner::Live(live) => {
+                live.folder_shares
+                    .add_folder(path, read_only, Some(&live.input_sender))
+            }
+            SessionHandleInner::Demo { folder_shares, .. } => {
+                folder_shares.add_folder(path, read_only, None)
+            }
+        }
+    }
+
+    /// Live unmounts a previously shared local folder from this session.
+    pub fn remove_shared_folder(
+        &self,
+        device_id: u32,
+    ) -> Result<SharedFolderEntry, FolderShareError> {
+        match &self.inner {
+            SessionHandleInner::Live(live) => {
+                live.folder_shares
+                    .remove_folder(device_id, Some(&live.input_sender))
+            }
+            SessionHandleInner::Demo { folder_shares, .. } => {
+                folder_shares.remove_folder(device_id, None)
+            }
         }
     }
 
@@ -302,8 +360,8 @@ impl SessionHandle {
                 live.cancelled.store(true, Ordering::Release);
                 live.input_sender.request_graceful_close();
             }
-            SessionHandleInner::Demo(tx) => {
-                let _ = tx.try_send(SessionCommand::Disconnect);
+            SessionHandleInner::Demo { cmd_tx, .. } => {
+                let _ = cmd_tx.try_send(SessionCommand::Disconnect);
             }
         }
     }
@@ -319,8 +377,8 @@ impl SessionHandle {
                 live.cancelled.store(true, Ordering::Release);
                 live.input_sender.request_close();
             }
-            SessionHandleInner::Demo(tx) => {
-                let _ = tx.try_send(SessionCommand::Disconnect);
+            SessionHandleInner::Demo { cmd_tx, .. } => {
+                let _ = cmd_tx.try_send(SessionCommand::Disconnect);
             }
         }
     }
@@ -369,8 +427,9 @@ pub fn build_ironrdp_config(
             connect.host.clipboard,
             connect.clipboard.is_some(),
         ))
-        // Never blindly redirect all local drives; explicit per-folder RDPDR is wired in Slice 4.
-        .with_rdpdr(false)
+        // Enable RDPDR with explicit opt-in folder sharing + live drive hot-plug capability
+        // (zero drives are announced unless configured in `host.shared_folders` or added live).
+        .with_rdpdr(true)
         .with_client_build(client_build_number())
         .with_client_dir("C:\\Windows\\System32\\mstscax.dll")
         .with_client_name(connect.client_name.clone())
@@ -529,8 +588,16 @@ pub fn spawn_live_session(
         None
     };
 
+    let (folder_shares, folder_warnings) =
+        FolderShareController::from_host_folders(&connect.host.shared_folders, wake_ui.clone(), false);
+    for warning in folder_warnings {
+        warn!(tab_id = tab_id.0, "{warning}");
+    }
+
     let (output_tx, output_rx) = output_channel(128);
-    let mut client = RdpClient::new(config, output_tx).with_desktop_updates();
+    let mut client = RdpClient::new(config, output_tx)
+        .with_desktop_updates()
+        .with_rdpdr_backend_factory(folder_shares.factory());
     let input_sender = client.input_sender();
     let clipboard_proxy = if let Some(attachment) = clipboard_attachment {
         let (factory, proxy) = attachment.bind_and_into_parts(&input_sender);
@@ -555,6 +622,7 @@ pub fn spawn_live_session(
             cancelled: Arc::clone(&cancelled),
             graceful_close_requested: Arc::clone(&graceful_close_requested),
             clipboard_proxy: clipboard_proxy.clone(),
+            folder_shares,
         }),
     };
 

@@ -10,6 +10,7 @@ pub mod clipboard;
 pub mod demo;
 pub mod frame;
 pub mod input;
+pub mod rdpdr;
 pub mod resize;
 pub mod session;
 pub mod tls;
@@ -30,6 +31,10 @@ pub use input::{
     TabInputState, WheelRotations,
 };
 pub use ironrdp_client::rdp::CliprdrBackendFactory;
+pub use rdpdr::{
+    FIRST_FOLDER_DEVICE_ID, FolderShareController, FolderShareError, MAX_SHARED_FOLDERS,
+    SharedFolderEntry, SharedFolderStatus, derive_share_name,
+};
 pub use resize::{
     DEFAULT_RESIZE_DEBOUNCE, MAX_DISPLAY_DIMENSION, MIN_DISPLAY_DIMENSION, ResizeDebouncer,
     ResizeTarget,

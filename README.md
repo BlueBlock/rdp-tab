@@ -2,7 +2,7 @@
 
 **Fast, native, cross-platform tabbed RDP client** — written in Rust and powered by [IronRDP](https://github.com/Devolutions/IronRDP).
 
-> **Status:** Active development — Slice 1 (GPU/platform POC), Slice 2 (live multi-tab IronRDP sessions), and Slice 3 (Host Sidebar, read-only `.rdp` watcher, `Ctrl+K` Quick Switcher, polished live Tab Wall, and borderless fullscreen mini-bar) complete. See [docs/v1-spec.md](docs/v1-spec.md) for the full design and implementation slices.
+> **Status:** Active development — Slice 1 (GPU/platform POC), Slice 2 (live multi-tab IronRDP sessions), Slice 3 (Host Sidebar, read-only `.rdp` watcher, `Ctrl+K` Quick Switcher, polished live Tab Wall, and borderless fullscreen mini-bar), and Slice 4 (multi-tab audio & clipboard arbitration, explicit/hot-plug `rdpdr` folder sharing, native Windows Hyper-V WMI discovery & `vmconnect`, RD Gateway badges, and auto-reconnect countdown UX) complete. See [docs/v1-spec.md](docs/v1-spec.md) for the full design and implementation slices.
 
 ## Highlights (Planned V1)
 

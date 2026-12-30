@@ -14,8 +14,9 @@
 
 # When patching `ironrdp-client` against `../IronRDP`, uncomment ALL direct
 # `ironrdp-*` crates listed in `Cargo.toml` (`ironrdp-client`, `ironrdp-cliprdr`,
-# `ironrdp-cliprdr-native`, `ironrdp-connector`, `ironrdp-graphics`, `ironrdp-input`,
-# `ironrdp-pdu`, `ironrdp-session`, `ironrdp-tls`) from ONE single checkout so Cargo
+# `ironrdp-cliprdr-native`, `ironrdp-connector`, `ironrdp-core`, `ironrdp-graphics`,
+# `ironrdp-input`, `ironrdp-pdu`, `ironrdp-rdpdr`, `ironrdp-rdpdr-native`,
+# `ironrdp-session`, `ironrdp-svc`, `ironrdp-tls`) from ONE single checkout so Cargo
 # unifies intra-workspace path dependencies and features (e.g. `ironrdp-tls/rustls`)
 # without lockfile package collisions.
 # [patch."https://github.com/Devolutions/IronRDP"]
@@ -38,6 +39,7 @@
 # ironrdp-rdpsnd-native = { path = "../IronRDP/crates/ironrdp-rdpsnd-native" }
 # ironrdp-session = { path = "../IronRDP/crates/ironrdp-session" }
 # ironrdp-sspi-native = { path = "../IronRDP/crates/ironrdp-sspi-native" }
+# ironrdp-svc = { path = "../IronRDP/crates/ironrdp-svc" }
 # ironrdp-tls = { path = "../IronRDP/crates/ironrdp-tls" }
 # ironrdp-tokio = { path = "../IronRDP/crates/ironrdp-tokio" }
 # ironrdp-vmconnect = { path = "../IronRDP/crates/ironrdp-vmconnect" }

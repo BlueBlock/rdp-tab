@@ -21,6 +21,8 @@ pub struct TabWallTileMeta {
     pub is_live_session: bool,
     /// Whether this tab is currently the workspace's active tab.
     pub is_active: bool,
+    /// Number of explicitly shared local folders mounted in this tab.
+    pub shared_folder_count: usize,
     /// Optional status detail note.
     pub status_note: Option<String>,
 }
@@ -411,21 +413,24 @@ fn paint_preview_overlay_badges(painter: &egui::Painter, rect: Rect, tile: &TabW
     );
 
     // Optional right-side transport/demo pill
-    let mut right_tags = Vec::new();
+    let mut right_tags: Vec<String> = Vec::new();
     if tile.is_active {
-        right_tags.push("Active");
+        right_tags.push("Active".to_owned());
     }
     if tile.tab.via_gateway {
-        right_tags.push("GW");
+        right_tags.push("GW".to_owned());
     }
     if matches!(
         tile.tab.host.transport,
         TransportKind::HyperVVmConnect { .. }
     ) {
-        right_tags.push("HV");
+        right_tags.push("HV".to_owned());
+    }
+    if tile.shared_folder_count > 0 {
+        right_tags.push(format!("F:{}", tile.shared_folder_count));
     }
     if !tile.is_live_session && matches!(tile.tab.status, TabStatus::Live { .. }) {
-        right_tags.push("Demo");
+        right_tags.push("Demo".to_owned());
     }
     if !right_tags.is_empty() {
         let tag_text = right_tags.join(" · ");
