@@ -28,6 +28,8 @@ egui = { version = "0.38", features = ["default_fonts"] }
 egui-wgpu = "0.38"
 egui-winit = "0.38"
 ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0", default-features = false }
+ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
+ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
 ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
 ironrdp-graphics = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
 ironrdp-input = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }

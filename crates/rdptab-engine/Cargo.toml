@@ -9,6 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ironrdp-cliprdr.workspace = true
+ironrdp-cliprdr-native.workspace = true
 ironrdp-connector.workspace = true
 ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true

@@ -56,6 +56,94 @@ pub enum ClipboardPolicy {
     Disabled,
 }
 
+impl ClipboardPolicy {
+    /// Toggles between active-tab-only arbitration and globally disabled clipboard sync.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::ActiveTabOnly => Self::Disabled,
+            Self::Disabled => Self::ActiveTabOnly,
+        }
+    }
+
+    /// Concise UI label describing this global clipboard mode.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ActiveTabOnly => "Active Tab",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+
+/// Preferred per-tab clipboard synchronization direction when enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardDirection {
+    /// Clipboard data flows in both directions when this tab owns the clipboard.
+    #[default]
+    Bidirectional,
+    /// Local OS clipboard may be pasted into the remote session, while remote updates are ignored.
+    LocalToRemote,
+    /// Remote copies may be published to the local OS clipboard, while local clipboard stays private.
+    RemoteToLocal,
+}
+
+impl ClipboardDirection {
+    /// Cycles through bidirectional, local-to-remote, and remote-to-local modes.
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Bidirectional => Self::LocalToRemote,
+            Self::LocalToRemote => Self::RemoteToLocal,
+            Self::RemoteToLocal => Self::Bidirectional,
+        }
+    }
+
+    /// Compact toolbar badge label for this direction.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Bidirectional => "Bi",
+            Self::LocalToRemote => "->Rem",
+            Self::RemoteToLocal => "<-Rem",
+        }
+    }
+
+    /// Human-readable description for tooltips.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Bidirectional => "Bidirectional (local <-> remote)",
+            Self::LocalToRemote => "Local -> Remote only (blocks remote from overwriting local clipboard)",
+            Self::RemoteToLocal => "Remote -> Local only (blocks local clipboard from leaking to remote)",
+        }
+    }
+}
+
+/// Effective resolved clipboard synchronization policy enforced on one tab's native bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabClipboardPolicy {
+    /// Neither direction is permitted (background tab, Tab Wall, or clipboard disabled).
+    #[default]
+    Disabled,
+    /// Local OS clipboard may be offered and served to the remote session.
+    LocalToRemote,
+    /// Remote clipboard offers may be published to the local OS clipboard.
+    RemoteToLocal,
+    /// Bidirectional clipboard synchronization is permitted.
+    Bidirectional,
+}
+
+impl TabClipboardPolicy {
+    /// Returns `true` when local OS clipboard contents may be sent to the remote session.
+    pub const fn allows_local_to_remote(self) -> bool {
+        matches!(self, Self::LocalToRemote | Self::Bidirectional)
+    }
+
+    /// Returns `true` when remote clipboard offers may be published to the local OS clipboard.
+    pub const fn allows_remote_to_local(self) -> bool {
+        matches!(self, Self::RemoteToLocal | Self::Bidirectional)
+    }
+}
+
 /// Multi-tab audio playback policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,6 +197,9 @@ pub struct TabModel {
     pub audio_keep_playing: bool,
     /// Per-tab clipboard enable toggle.
     pub clipboard_enabled: bool,
+    /// Per-tab clipboard direction when active and enabled.
+    #[serde(default)]
+    pub clipboard_direction: ClipboardDirection,
     /// Whether this tab is using an RD Gateway transport.
     pub via_gateway: bool,
 }
@@ -216,6 +307,7 @@ impl TabWorkspace {
             muted: !host.audio,
             audio_keep_playing: false,
             clipboard_enabled: host.clipboard,
+            clipboard_direction: ClipboardDirection::Bidirectional,
             via_gateway: host.gateway.is_some(),
             host,
             status: TabStatus::Connecting,
@@ -306,7 +398,22 @@ impl TabWorkspace {
         let Some(tab) = self.tab(id) else {
             return false;
         };
-        tab.clipboard_enabled && self.active_tab == Some(id)
+        tab.host.clipboard && tab.clipboard_enabled && self.active_tab == Some(id)
+    }
+
+    /// Resolves the effective directional [`TabClipboardPolicy`] for `id`.
+    pub fn tab_clipboard_policy(&self, id: TabId) -> TabClipboardPolicy {
+        if !self.tab_owns_clipboard(id) {
+            return TabClipboardPolicy::Disabled;
+        }
+        let Some(tab) = self.tab(id) else {
+            return TabClipboardPolicy::Disabled;
+        };
+        match tab.clipboard_direction {
+            ClipboardDirection::Bidirectional => TabClipboardPolicy::Bidirectional,
+            ClipboardDirection::LocalToRemote => TabClipboardPolicy::LocalToRemote,
+            ClipboardDirection::RemoteToLocal => TabClipboardPolicy::RemoteToLocal,
+        }
     }
 
     /// Returns `true` if `id` is currently permitted to output audio.
@@ -416,6 +523,37 @@ mod tests {
         assert_eq!(AudioPolicy::ActiveTabOnly.cycle(), AudioPolicy::AllUnmutedTabs);
         assert_eq!(AudioPolicy::AllUnmutedTabs.cycle(), AudioPolicy::Muted);
         assert_eq!(AudioPolicy::Muted.cycle(), AudioPolicy::ActiveTabOnly);
+    }
+
+    #[test]
+    fn clipboard_policy_and_direction_gate_inactive_and_disabled_tabs() {
+        let mut ws = TabWorkspace::new();
+        let t1 = ws.open_tab(sample_host("win-01.example.invalid"));
+        let t2 = ws.open_tab(sample_host("win-02.example.invalid"));
+
+        assert_eq!(ws.tab_clipboard_policy(t1), TabClipboardPolicy::Disabled);
+        assert_eq!(ws.tab_clipboard_policy(t2), TabClipboardPolicy::Bidirectional);
+
+        ws.tab_mut(t2).unwrap().clipboard_direction = ClipboardDirection::LocalToRemote;
+        assert_eq!(ws.tab_clipboard_policy(t2), TabClipboardPolicy::LocalToRemote);
+        assert!(ws.tab_clipboard_policy(t2).allows_local_to_remote());
+        assert!(!ws.tab_clipboard_policy(t2).allows_remote_to_local());
+
+        // Switching to t1 immediately disables t2 and enables t1.
+        assert!(ws.activate(t1));
+        assert_eq!(ws.tab_clipboard_policy(t1), TabClipboardPolicy::Bidirectional);
+        assert_eq!(ws.tab_clipboard_policy(t2), TabClipboardPolicy::Disabled);
+
+        // Global disable gates all tabs.
+        ws.clipboard_policy = ws.clipboard_policy.cycle();
+        assert_eq!(ws.clipboard_policy, ClipboardPolicy::Disabled);
+        assert_eq!(ws.tab_clipboard_policy(t1), TabClipboardPolicy::Disabled);
+        assert_eq!(ws.clipboard_policy.cycle(), ClipboardPolicy::ActiveTabOnly);
+
+        // Per-tab toggle disables only that tab.
+        ws.clipboard_policy = ClipboardPolicy::ActiveTabOnly;
+        ws.tab_mut(t1).unwrap().clipboard_enabled = false;
+        assert_eq!(ws.tab_clipboard_policy(t1), TabClipboardPolicy::Disabled);
     }
 
     #[test]

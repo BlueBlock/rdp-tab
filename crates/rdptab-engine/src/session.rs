@@ -15,9 +15,7 @@ use ironrdp_client::config::{
     TransportKind as IronTransportKind,
 };
 use ironrdp_client::output_channel::output_channel;
-use ironrdp_client::rdp::{
-    CliprdrBackendFactory, RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent,
-};
+use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent};
 use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_session::SessionError;
@@ -27,6 +25,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::clipboard::{ClipboardAttachment, ClipboardProxySlot};
 
 use crate::frame::{
     AutoReconnectResponder, DesktopFrameUpdate, DirtyRect, PointerBitmap, RemotePointer,
@@ -93,13 +93,13 @@ pub struct SessionConnectConfig {
     pub trust_store_path: Option<PathBuf>,
     /// Optional GUI wake callback triggered whenever a session event is emitted.
     pub wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Optional clipboard backend factory created on the main STA GUI thread.
+    /// Optional main-thread clipboard attachment built from [`crate::TabClipboard::new`].
     ///
     /// `RDPTab` never allows `RdpClient::run()` to instantiate `WinClipboard` on its
     /// background session thread (which has no Win32 message loop or STA pump and would
     /// race across tabs). Clipboard redirection is only enabled when both `host.clipboard`
-    /// is `true` and a main-thread factory is supplied here.
-    pub cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
+    /// is `true` and a main-thread attachment is supplied here.
+    pub clipboard: Option<ClipboardAttachment>,
     /// Whether this tab's audio stream should start muted before `RdpClient::run()` begins
     /// (preventing startup audio blips on background or muted tabs; survives reconnects).
     pub initial_audio_muted: bool,
@@ -117,10 +117,7 @@ impl fmt::Debug for SessionConnectConfig {
             .field("client_name", &self.client_name)
             .field("auto_reconnect_attempts", &self.auto_reconnect_attempts)
             .field("trust_store_path", &self.trust_store_path)
-            .field(
-                "has_cliprdr_factory",
-                &self.cliprdr_backend_factory.is_some(),
-            )
+            .field("has_clipboard", &self.clipboard.is_some())
             .field("initial_audio_muted", &self.initial_audio_muted)
             .finish_non_exhaustive()
     }
@@ -147,6 +144,7 @@ struct LiveSessionHandle {
     resize_tx: mpsc::Sender<ResizeTarget>,
     cancelled: Arc<AtomicBool>,
     graceful_close_requested: Arc<AtomicBool>,
+    clipboard_proxy: Option<ClipboardProxySlot>,
 }
 
 /// Control handle for either a live `IronRDP` session or a synthetic Slice 1 demo session.
@@ -297,6 +295,9 @@ impl SessionHandle {
     pub fn disconnect_graceful(&self) {
         match &self.inner {
             SessionHandleInner::Live(live) => {
+                if let Some(proxy) = &live.clipboard_proxy {
+                    proxy.close();
+                }
                 live.graceful_close_requested.store(true, Ordering::Release);
                 live.cancelled.store(true, Ordering::Release);
                 live.input_sender.request_graceful_close();
@@ -311,6 +312,9 @@ impl SessionHandle {
     pub fn disconnect_immediate(&self) {
         match &self.inner {
             SessionHandleInner::Live(live) => {
+                if let Some(proxy) = &live.clipboard_proxy {
+                    proxy.close();
+                }
                 live.graceful_close_requested.store(true, Ordering::Release);
                 live.cancelled.store(true, Ordering::Release);
                 live.input_sender.request_close();
@@ -363,7 +367,7 @@ pub fn build_ironrdp_config(
         .with_audio_volume_mode(VolumeMode::Software)
         .with_clipboard(resolve_clipboard_type(
             connect.host.clipboard,
-            connect.cliprdr_backend_factory.is_some(),
+            connect.clipboard.is_some(),
         ))
         // Never blindly redirect all local drives; explicit per-folder RDPDR is wired in Slice 4.
         .with_rdpdr(false)
@@ -519,21 +523,25 @@ pub fn spawn_live_session(
     let auto_reconnect_attempts = connect.auto_reconnect_attempts;
 
     let config = build_ironrdp_config(tab_id, &connect, event_tx.clone(), Arc::clone(&cancelled))?;
-    let cliprdr_factory = if connect.host.clipboard {
-        connect.cliprdr_backend_factory.take()
+    let clipboard_attachment = if connect.host.clipboard {
+        connect.clipboard.take()
     } else {
         None
     };
 
     let (output_tx, output_rx) = output_channel(128);
     let mut client = RdpClient::new(config, output_tx).with_desktop_updates();
-    if let Some(factory) = cliprdr_factory {
+    let input_sender = client.input_sender();
+    let clipboard_proxy = if let Some(attachment) = clipboard_attachment {
+        let (factory, proxy) = attachment.bind_and_into_parts(&input_sender);
         client = client.with_cliprdr_backend_factory(factory);
-    }
+        proxy
+    } else {
+        None
+    };
     if auto_reconnect_attempts > 0 {
         client = client.with_auto_reconnect(auto_reconnect_attempts);
     }
-    let input_sender = client.input_sender();
     // Apply initial mute BEFORE `client.run()` starts so background or muted tabs never
     // emit a startup audio blip, and keep it intact across reconnects/redirects.
     input_sender.set_audio_muted(connect.initial_audio_muted);
@@ -546,6 +554,7 @@ pub fn spawn_live_session(
             resize_tx,
             cancelled: Arc::clone(&cancelled),
             graceful_close_requested: Arc::clone(&graceful_close_requested),
+            clipboard_proxy: clipboard_proxy.clone(),
         }),
     };
 
@@ -560,6 +569,9 @@ pub fn spawn_live_session(
         .name(thread_name)
         .spawn(move || {
             rt_for_client.block_on(client.run());
+            if let Some(proxy) = clipboard_proxy {
+                proxy.close();
+            }
         })
         .map_err(|err| {
             SessionConfigError::InvalidConfig(format!("failed to spawn RDP session thread: {err}"))
@@ -946,7 +958,7 @@ mod tests {
             trust_store: Arc::new(Mutex::new(TrustStore::default())),
             trust_store_path: None,
             wake_ui: None,
-            cliprdr_backend_factory: None,
+            clipboard: None,
             initial_audio_muted: false,
         }
     }

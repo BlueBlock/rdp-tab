@@ -133,6 +133,8 @@ pub struct FullscreenBarActions {
     pub toggle_keyboard_grab: bool,
     /// Toggle mute on the active tab.
     pub toggle_active_mute: bool,
+    /// Toggle clipboard sync on the active tab.
+    pub toggle_active_clipboard: bool,
     /// Exit borderless fullscreen.
     pub exit_fullscreen: bool,
     /// Toggle mini-bar pin state.
@@ -221,6 +223,7 @@ pub fn render_fullscreen_mini_bar(
                         }
 
                         render_fullscreen_audio_toggle(ui, tabs, active_tab_id, actions);
+                        render_fullscreen_clipboard_toggle(ui, tabs, active_tab_id, actions);
 
                         let grab_text = if keyboard_grabbed {
                             RichText::new("Ungrab Keys")
@@ -280,6 +283,35 @@ fn render_fullscreen_audio_toggle(
         .clicked()
     {
         actions.toggle_active_mute = true;
+    }
+}
+
+fn render_fullscreen_clipboard_toggle(
+    ui: &mut egui::Ui,
+    tabs: &[TabModel],
+    active_tab_id: Option<TabId>,
+    actions: &mut FullscreenBarActions,
+) {
+    let Some(active_tab) = active_tab_id.and_then(|id| tabs.iter().find(|t| t.id == id)) else {
+        return;
+    };
+    if !active_tab.host.clipboard {
+        return;
+    }
+    let disabled = !active_tab.clipboard_enabled;
+    let clip_text = if disabled {
+        RichText::new("Clip Off")
+            .small()
+            .color(Color32::from_rgb(252, 165, 165))
+    } else {
+        RichText::new(format!("Clip {}", active_tab.clipboard_direction.short_label())).small()
+    };
+    if ui
+        .selectable_label(disabled, clip_text)
+        .on_hover_text("Toggle per-tab clipboard synchronization")
+        .clicked()
+    {
+        actions.toggle_active_clipboard = true;
     }
 }
 

@@ -6,6 +6,7 @@
 //! `ironrdp-client` sessions upload straight into `rdptab-gpu` `Bgra8Unorm` textures
 //! with zero CPU pixel swizzling.
 
+pub mod clipboard;
 pub mod demo;
 pub mod frame;
 pub mod input;
@@ -13,6 +14,10 @@ pub mod resize;
 pub mod session;
 pub mod tls;
 
+pub use clipboard::{
+    ClipboardAttachment, ClipboardBridge, ClipboardInitError, ClipboardProxySlot,
+    ClipboardSyncPolicy, TabClipboard, arbitrate_tab_clipboards, to_native_sync_policy,
+};
 pub use demo::spawn_demo_session;
 pub use ironrdp_client::audio::VolumeMode;
 pub use ironrdp_client::rdp::CliprdrBackendFactory;

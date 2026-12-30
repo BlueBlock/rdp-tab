@@ -15,13 +15,15 @@ use egui_wgpu::Renderer as EguiWgpuRenderer;
 use egui_wgpu::ScreenDescriptor;
 use egui_winit::State as EguiWinitState;
 use rdptab_core::{
-    AudioPolicy, AuthMode, ChordAction, HostEntry, HostLibrary, ScaleMode, SwitcherCandidate,
-    SwitcherItemKind, TabId, TabModel, TabStatus, TabWorkspace, TransportKind, TrustStore,
+    AudioPolicy, AuthMode, ChordAction, ClipboardPolicy, HostEntry, HostLibrary, ScaleMode,
+    SwitcherCandidate, SwitcherItemKind, TabClipboardPolicy, TabId, TabModel, TabStatus,
+    TabWorkspace, TransportKind, TrustStore,
 };
 use rdptab_engine::{
-    AutoReconnectResponder, InputOp, PointerBitmap, RemotePointer, SessionConnectConfig,
-    SessionCredentials, SessionEvent, SessionHandle, TabInputState, TlsTrustDecision,
-    spawn_demo_session, spawn_live_session,
+    AutoReconnectResponder, ClipboardBridge, ClipboardSyncPolicy, InputOp, PointerBitmap,
+    RemotePointer, SessionConnectConfig, SessionCredentials, SessionEvent, SessionHandle,
+    TabClipboard, TabInputState, TlsTrustDecision, arbitrate_tab_clipboards, spawn_demo_session,
+    spawn_live_session, to_native_sync_policy,
 };
 use rdptab_gpu::{DesktopBlitCallback, DesktopGpuResources, preferred_backends};
 use rdptab_platform::{
@@ -279,6 +281,7 @@ struct PointerFocusState {
 
 struct TabRuntime {
     handle: Option<SessionHandle>,
+    clipboard: Option<TabClipboard>,
     input_state: TabInputState,
     remote_size: (u16, u16),
     pointer: RemotePointer,
@@ -294,6 +297,7 @@ impl Default for TabRuntime {
     fn default() -> Self {
         Self {
             handle: None,
+            clipboard: None,
             input_state: TabInputState::new(),
             remote_size: (1280, 720),
             pointer: RemotePointer::Default,
@@ -518,7 +522,13 @@ impl RdpTabApp {
                 .sync_to_active(active_idx, self.workspace.tabs().len());
         }
         self.workspace.tab_wall_open = target;
+        self.sync_channel_arbitration();
+    }
+
+    /// Synchronizes both active-tab audio and clipboard arbitration across all open tabs.
+    fn sync_channel_arbitration(&mut self) {
         self.sync_audio_arbitration();
+        self.sync_clipboard_arbitration();
     }
 
     /// Pushes current `TabWorkspace` audio arbitration state lock-free to every open tab.
@@ -528,6 +538,65 @@ impl RdpTabApp {
                 && let Some(handle) = &rt.handle
             {
                 handle.set_audio_enabled(self.workspace.tab_allows_audio(tab.id));
+            }
+        }
+    }
+
+    /// Applies 3-phase multi-tab clipboard arbitration (disable inactive -> enable active ->
+    /// anti-leak local clipboard push when no tab owns the OS clipboard).
+    fn sync_clipboard_arbitration(&mut self) {
+        let tab_policies: Vec<(TabId, TabClipboardPolicy)> = self
+            .workspace
+            .tabs()
+            .iter()
+            .map(|tab| (tab.id, self.workspace.tab_clipboard_policy(tab.id)))
+            .collect();
+
+        for &(id, policy) in &tab_policies {
+            if let Some(rt) = self.tab_runtimes.get(&id)
+                && let Some(handle) = &rt.handle
+            {
+                handle.set_clipboard_active(policy != TabClipboardPolicy::Disabled);
+            }
+        }
+
+        let policy_map: HashMap<TabId, ClipboardSyncPolicy> = tab_policies
+            .into_iter()
+            .map(|(id, policy)| (id, to_native_sync_policy(policy)))
+            .collect();
+
+        let mut entries: Vec<(ClipboardSyncPolicy, &mut TabClipboard)> = self
+            .tab_runtimes
+            .iter_mut()
+            .filter_map(|(id, rt)| {
+                let cb = rt.clipboard.as_mut()?;
+                let desired = policy_map
+                    .get(id)
+                    .copied()
+                    .unwrap_or(ClipboardSyncPolicy::Disabled);
+                Some((desired, cb))
+            })
+            .collect();
+
+        if !entries.is_empty() {
+            let _ = arbitrate_tab_clipboards(&mut entries);
+        }
+    }
+
+    fn any_other_tab_owns_os_clipboard(&self, exclude: TabId) -> bool {
+        self.tab_runtimes.iter().any(|(&id, rt)| {
+            id != exclude
+                && rt
+                    .clipboard
+                    .as_ref()
+                    .is_some_and(ClipboardBridge::owns_os_clipboard)
+        })
+    }
+
+    fn poll_tab_clipboards(&mut self) {
+        for rt in self.tab_runtimes.values_mut() {
+            if let Some(cb) = rt.clipboard.as_mut() {
+                cb.poll();
             }
         }
     }
@@ -555,6 +624,29 @@ impl RdpTabApp {
         self.sync_audio_arbitration();
     }
 
+    fn toggle_tab_clipboard(&mut self, tab_id: TabId) {
+        if let Some(tab) = self.workspace.tab_mut(tab_id)
+            && tab.host.clipboard
+        {
+            tab.clipboard_enabled = !tab.clipboard_enabled;
+            self.sync_clipboard_arbitration();
+        }
+    }
+
+    fn cycle_tab_clipboard_direction(&mut self, tab_id: TabId) {
+        if let Some(tab) = self.workspace.tab_mut(tab_id)
+            && tab.host.clipboard
+        {
+            tab.clipboard_direction = tab.clipboard_direction.cycle();
+            self.sync_clipboard_arbitration();
+        }
+    }
+
+    fn cycle_clipboard_policy(&mut self) {
+        self.workspace.clipboard_policy = self.workspace.clipboard_policy.cycle();
+        self.sync_clipboard_arbitration();
+    }
+
     fn cycle_active_tab(&mut self, delta: isize) {
         self.release_active_tab_inputs();
         self.workspace.cycle_tab(delta);
@@ -564,7 +656,7 @@ impl RdpTabApp {
         {
             rt.cursor_dirty = true;
         }
-        self.sync_audio_arbitration();
+        self.sync_channel_arbitration();
     }
 
     fn open_quick_switcher(&mut self) {
@@ -728,7 +820,7 @@ impl RdpTabApp {
             if let Some(rt) = self.tab_runtimes.get_mut(&id) {
                 rt.cursor_dirty = true;
             }
-            self.sync_audio_arbitration();
+            self.sync_channel_arbitration();
         }
     }
 
@@ -763,14 +855,14 @@ impl RdpTabApp {
                 ..TabRuntime::default()
             },
         );
-        self.sync_audio_arbitration();
+        self.sync_channel_arbitration();
     }
 
     fn open_live_tab(&mut self, host: HostEntry) {
         self.release_active_tab_inputs();
         let tab_id = self.workspace.open_tab(host.clone());
         self.tab_runtimes.insert(tab_id, TabRuntime::default());
-        self.sync_audio_arbitration();
+        self.sync_channel_arbitration();
         self.initiate_live_connect(tab_id, host, false, None);
     }
 
@@ -781,10 +873,14 @@ impl RdpTabApp {
         force_prompt: bool,
         error_banner: Option<String>,
     ) {
-        // Cancel any previous session on this tab before reconnecting.
+        // Cancel any previous session and tear down its main-thread clipboard bridge before reconnecting.
         if let Some(rt) = self.tab_runtimes.get_mut(&tab_id) {
             if let Some(old) = rt.handle.take() {
                 old.disconnect_immediate();
+            }
+            if let Some(old_cb) = rt.clipboard.take() {
+                old_cb.detach();
+                drop(old_cb);
             }
             rt.pending_reconnect = None;
             rt.status_note = None;
@@ -864,6 +960,35 @@ impl RdpTabApp {
         credentials: Option<SessionCredentials>,
         used_saved_credential: bool,
     ) {
+        // Ensure any previously active tab is downgraded before spawning this tab's bridge.
+        self.sync_channel_arbitration();
+
+        let (mut clipboard_owner, clipboard_attachment) = if host.clipboard {
+            let mut initial_policy = self.workspace.tab_clipboard_policy(tab_id);
+            // If another tab currently owns the local OS clipboard, withhold `local_to_remote`
+            // during initial `CLIPRDR` handshake so `RemoteRequestsFormatList` cannot leak
+            // the other remote session's data into this new session.
+            if self.any_other_tab_owns_os_clipboard(tab_id) {
+                initial_policy = match initial_policy {
+                    TabClipboardPolicy::Bidirectional | TabClipboardPolicy::RemoteToLocal => {
+                        TabClipboardPolicy::RemoteToLocal
+                    }
+                    TabClipboardPolicy::LocalToRemote | TabClipboardPolicy::Disabled => {
+                        TabClipboardPolicy::Disabled
+                    }
+                };
+            }
+            match TabClipboard::new(initial_policy) {
+                Ok((owner, attachment)) => (Some(owner), Some(attachment)),
+                Err(err) => {
+                    warn!(%err, tab_id = tab_id.0, "OS clipboard unavailable; continuing session without clipboard redirection");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         let (init_w, init_h, scale_pct) = self.current_initial_desktop_extent();
         let connect = SessionConnectConfig {
             host: host.clone(),
@@ -877,9 +1002,7 @@ impl RdpTabApp {
             trust_store: Arc::clone(&self.trust_store),
             trust_store_path: self.trust_store_path.clone(),
             wake_ui: Some(Arc::clone(&self.wake_cb)),
-            // Clipboard remains safely disabled until Slice 4 injects a main-thread STA
-            // active-tab clipboard arbiter (avoiding non-STA `WinClipboard` on worker threads).
-            cliprdr_backend_factory: None,
+            clipboard: clipboard_attachment,
             initial_audio_muted: !self.workspace.tab_allows_audio(tab_id),
         };
 
@@ -896,6 +1019,10 @@ impl RdpTabApp {
         ) {
             Ok(handle) => {
                 let rt = self.tab_runtimes.entry(tab_id).or_default();
+                if let Some(old_cb) = std::mem::replace(&mut rt.clipboard, clipboard_owner.take()) {
+                    old_cb.detach();
+                    drop(old_cb);
+                }
                 rt.handle = Some(handle);
                 rt.remote_size = (init_w, init_h);
                 if used_saved_credential {
@@ -903,9 +1030,10 @@ impl RdpTabApp {
                 }
                 rt.status_note = Some("Handshaking…".to_owned());
                 self.pointer_state.desktop_focused = true;
-                self.sync_audio_arbitration();
+                self.sync_channel_arbitration();
             }
             Err(err) => {
+                drop(clipboard_owner);
                 if let Some(tab) = self.workspace.tab_mut(tab_id) {
                     tab.status = TabStatus::Failed {
                         error: err.to_string(),
@@ -920,6 +1048,10 @@ impl RdpTabApp {
             rt.pending_reconnect = None;
             if let Some(handle) = rt.handle.take() {
                 handle.disconnect_immediate();
+            }
+            if let Some(cb) = rt.clipboard.take() {
+                cb.detach();
+                drop(cb);
             }
         }
         if self.auth_dialog.as_ref().is_some_and(|d| d.tab_id == id) {
@@ -952,7 +1084,7 @@ impl RdpTabApp {
             res.remove_tab(id.0);
         }
         self.restore_local_cursor();
-        self.sync_audio_arbitration();
+        self.sync_channel_arbitration();
     }
 
     fn shutdown_all_sessions(&mut self) {
@@ -966,6 +1098,10 @@ impl RdpTabApp {
             rt.pending_reconnect = None;
             if let Some(handle) = rt.handle.take() {
                 handle.disconnect_immediate();
+            }
+            if let Some(cb) = rt.clipboard.take() {
+                cb.detach();
+                drop(cb);
             }
         }
     }
@@ -1215,10 +1351,15 @@ impl RdpTabApp {
                 if let Some(rt) = self.tab_runtimes.get_mut(&tab_id) {
                     rt.handle = None;
                     rt.pending_reconnect = None;
+                    if let Some(cb) = rt.clipboard.take() {
+                        cb.detach();
+                        drop(cb);
+                    }
                 }
                 if let Some(tab) = self.workspace.tab_mut(tab_id) {
                     tab.status = TabStatus::Disconnected { reason };
                 }
+                self.sync_clipboard_arbitration();
             }
             SessionEvent::Failed {
                 tab_id,
@@ -1228,6 +1369,10 @@ impl RdpTabApp {
                 let used_saved = self.tab_runtimes.get_mut(&tab_id).is_some_and(|rt| {
                     rt.handle = None;
                     rt.pending_reconnect = None;
+                    if let Some(cb) = rt.clipboard.take() {
+                        cb.detach();
+                        drop(cb);
+                    }
                     rt.auth.saved_cred == SavedCredStatus::Used
                 });
                 let host_opt = self.workspace.tab(tab_id).map(|t| t.host.clone());
@@ -1236,6 +1381,7 @@ impl RdpTabApp {
                         error: error.clone(),
                     };
                 }
+                self.sync_clipboard_arbitration();
                 if auth_error
                     && self.auth_dialog.is_none()
                     && let Some(host) = host_opt
@@ -1573,6 +1719,12 @@ impl RdpTabApp {
             self.toggle_tab_mute(id);
             needs_redraw = true;
         }
+        if fs.toggle_active_clipboard
+            && let Some(id) = self.workspace.active_tab_id()
+        {
+            self.toggle_tab_clipboard(id);
+            needs_redraw = true;
+        }
         if fs.exit_fullscreen {
             self.set_fullscreen(false);
             needs_redraw = true;
@@ -1614,12 +1766,24 @@ impl RdpTabApp {
             self.cycle_audio_policy();
             needs_redraw = true;
         }
+        if actions.cycle_clipboard_policy {
+            self.cycle_clipboard_policy();
+            needs_redraw = true;
+        }
         if let Some(tab_id) = actions.toggle_tab_mute {
             self.toggle_tab_mute(tab_id);
             needs_redraw = true;
         }
         if let Some(tab_id) = actions.toggle_tab_keep_audio {
             self.toggle_tab_keep_audio(tab_id);
+            needs_redraw = true;
+        }
+        if let Some(tab_id) = actions.toggle_tab_clipboard {
+            self.toggle_tab_clipboard(tab_id);
+            needs_redraw = true;
+        }
+        if let Some(tab_id) = actions.cycle_tab_clipboard_dir {
+            self.cycle_tab_clipboard_direction(tab_id);
             needs_redraw = true;
         }
         if let Some((tab_id, mode)) = actions.set_scale_mode
@@ -1666,6 +1830,7 @@ impl RdpTabApp {
     #[allow(clippy::too_many_lines)]
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         let drain = self.drain_session_events();
+        self.poll_tab_clipboards();
         let now = Instant::now();
         let fs_hide_deadline = if self.workspace.fullscreen {
             self.fullscreen_bar.tick(now)
@@ -1774,6 +1939,7 @@ impl RdpTabApp {
                     root_ui,
                     meta,
                     self.workspace.audio_policy,
+                    self.workspace.clipboard_policy,
                     &mut self.workspace.keyboard_grabbed,
                     &mut actions,
                 );
@@ -2010,6 +2176,9 @@ impl RdpTabApp {
         // if the remote session holds buttons down so drags never stick.
         if state == ElementState::Pressed && pointer_inside {
             self.pointer_state.desktop_focused = true;
+            // Re-check clipboard arbitration if this tab was constrained while another tab
+            // owned the OS clipboard and a local/background app has since replaced it.
+            self.sync_clipboard_arbitration();
             self.egui_ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
@@ -2091,8 +2260,11 @@ struct UiFrameActions {
     toggle_fullscreen: bool,
     open_quick_switcher: bool,
     cycle_audio_policy: bool,
+    cycle_clipboard_policy: bool,
     toggle_tab_mute: Option<TabId>,
     toggle_tab_keep_audio: Option<TabId>,
+    toggle_tab_clipboard: Option<TabId>,
+    cycle_tab_clipboard_dir: Option<TabId>,
     set_scale_mode: Option<(TabId, ScaleMode)>,
     send_ctrl_alt_del: Option<TabId>,
     reconnect_tab: Option<(TabId, bool)>,
@@ -2156,6 +2328,24 @@ fn render_tab_strip(
                             .color(Color32::from_rgb(147, 197, 253)),
                     )
                     .on_hover_text(adapter_name);
+
+                    let clip_color = match workspace.clipboard_policy {
+                        ClipboardPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
+                        ClipboardPolicy::Disabled => Color32::from_rgb(252, 165, 165),
+                    };
+                    if ui
+                        .small_button(
+                            RichText::new(format!("Clip: {}", workspace.clipboard_policy.label()))
+                                .small()
+                                .color(clip_color),
+                        )
+                        .on_hover_text(
+                            "Toggle global multi-tab clipboard arbitration (Active Tab <-> Disabled). Inactive tabs never open the OS clipboard.",
+                        )
+                        .clicked()
+                    {
+                        actions.cycle_clipboard_policy = true;
+                    }
 
                     let policy_color = match workspace.audio_policy {
                         AudioPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
@@ -2244,6 +2434,14 @@ fn render_tab_strip_pill(
                     )
                     .on_hover_text("Background audio enabled for this tab");
                 }
+                if tab.host.clipboard && !tab.clipboard_enabled {
+                    ui.label(
+                        RichText::new("C")
+                            .small()
+                            .color(Color32::from_rgb(252, 165, 165)),
+                    )
+                    .on_hover_text("Tab clipboard sync paused");
+                }
                 if ui.small_button("×").on_hover_text("Close tab").clicked() {
                     actions.close_tab = Some(tab.id);
                 }
@@ -2325,10 +2523,53 @@ fn format_session_status_text(meta: &ActiveTabViewMeta) -> String {
     }
 }
 
+fn render_clipboard_toolbar_controls(
+    ui: &mut egui::Ui,
+    tab: &TabModel,
+    clipboard_policy: ClipboardPolicy,
+    actions: &mut UiFrameActions,
+) {
+    if !tab.host.clipboard {
+        ui.label(RichText::new("Clip Off").small().weak())
+            .on_hover_text("Clipboard redirection disabled in host settings");
+        return;
+    }
+
+    if clipboard_policy != ClipboardPolicy::Disabled
+        && tab.clipboard_enabled
+        && ui
+            .small_button(tab.clipboard_direction.short_label())
+            .on_hover_text(format!(
+                "Clipboard direction: {} (click to cycle)",
+                tab.clipboard_direction.description()
+            ))
+            .clicked()
+    {
+        actions.cycle_tab_clipboard_dir = Some(tab.id);
+    }
+
+    let disabled = !tab.clipboard_enabled || clipboard_policy == ClipboardPolicy::Disabled;
+    let clip_text = if !tab.clipboard_enabled {
+        RichText::new("Clip Off").color(Color32::from_rgb(252, 165, 165))
+    } else if clipboard_policy == ClipboardPolicy::Disabled {
+        RichText::new("Clip (Off)").weak()
+    } else {
+        RichText::new("Clip")
+    };
+    if ui
+        .selectable_label(disabled, clip_text)
+        .on_hover_text("Toggle per-tab clipboard synchronization")
+        .clicked()
+    {
+        actions.toggle_tab_clipboard = Some(tab.id);
+    }
+}
+
 fn render_session_toolbar(
     root_ui: &mut egui::Ui,
     meta: &ActiveTabViewMeta,
     audio_policy: AudioPolicy,
+    clipboard_policy: ClipboardPolicy,
     keyboard_grabbed: &mut bool,
     actions: &mut UiFrameActions,
 ) {
@@ -2387,6 +2628,8 @@ fn render_session_toolbar(
                         *keyboard_grabbed = !*keyboard_grabbed;
                     }
                     render_audio_toolbar_controls(ui, &meta.tab, audio_policy, actions);
+                    ui.separator();
+                    render_clipboard_toolbar_controls(ui, &meta.tab, clipboard_policy, actions);
                     ui.separator();
                     for (label, mode) in [
                         ("1:1", ScaleMode::OneToOne),
@@ -2829,6 +3072,18 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_tab_clipboards();
+        #[cfg(target_os = "macos")]
+        if self.tab_runtimes.values().any(|rt| rt.clipboard.is_some())
+            && let Some(poll_deadline) =
+                Instant::now().checked_add(std::time::Duration::from_millis(250))
+        {
+            match event_loop.control_flow() {
+                ControlFlow::Poll => {}
+                ControlFlow::WaitUntil(cur) if cur <= poll_deadline => {}
+                _ => event_loop.set_control_flow(ControlFlow::WaitUntil(poll_deadline)),
+            }
+        }
         if self.workspace.fullscreen {
             let was_visible = self.fullscreen_bar.visible;
             let next_deadline = self.fullscreen_bar.tick(Instant::now());
@@ -2915,6 +3170,10 @@ impl RdpTabApp {
                 {
                     handle.send_input_ops(&mut rt.input_state, modifier_ops(mods.state()));
                 }
+                false
+            }
+            WindowEvent::Focused(true) => {
+                self.sync_clipboard_arbitration();
                 false
             }
             WindowEvent::Focused(false) => {

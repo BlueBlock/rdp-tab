@@ -24,8 +24,8 @@ pub use switcher::{
     SwitcherCandidate, SwitcherItemKind, SwitcherMatch, fuzzy_match_score, rank_switcher_candidates,
 };
 pub use tabs::{
-    AudioPolicy, ChordAction, ClipboardPolicy, KeyChord, Modifiers, TabId, TabModel, TabStatus,
-    TabWorkspace,
+    AudioPolicy, ChordAction, ClipboardDirection, ClipboardPolicy, KeyChord, Modifiers,
+    TabClipboardPolicy, TabId, TabModel, TabStatus, TabWorkspace,
 };
 pub use trust::{
     CertCheck, CertPin, TrustStore, TrustStoreError, format_fingerprint_colons,
