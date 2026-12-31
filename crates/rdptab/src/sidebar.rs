@@ -4,8 +4,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rdptab_core::{FolderNode, HostEntry, HostLibrary, ImportedRdp, TransportKind};
+use egui::{
+    Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2,
+};
+use rdptab_core::{
+    CredentialEntry, FolderNode, HostEntry, HostLibrary, ImportedRdp, TabModel, TabStatus,
+    TransportKind,
+};
 #[cfg(windows)]
 use rdptab_platform::{HyperVVmInfo, HyperVVmState};
 use rdptab_platform::{native_folder_picker_available, pick_folder};
@@ -13,6 +18,7 @@ use rdptab_platform::{native_folder_picker_available, pick_folder};
 use crate::hyperv_ui::HyperVDiscoveryState;
 #[cfg(windows)]
 use crate::hyperv_ui::vm_to_host_entry;
+use crate::ui_theme::{UiPalette, primary_button};
 use crate::watcher::{RdpWatchSnapshot, WatchedFolderState};
 
 /// Mutable UI state owned by the collapsible host sidebar.
@@ -43,13 +49,28 @@ pub enum AddHostRequest {
 
 /// Actions emitted by the sidebar during one UI frame.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SidebarActions {
-    /// Connect to a host (from Quick Connect, saved host, or read-only `.rdp` entry).
+    /// Focus an already-open tab for this host, or connect in a new tab if not open.
     pub connect_host: Option<HostEntry>,
+    /// Always open a fresh session tab even if a tab for this host is already open.
+    pub connect_new_tab_host: Option<HostEntry>,
+    /// Open/focus every saved host inside the given normalized folder path.
+    pub connect_folder: Option<String>,
+    /// Ad-hoc Quick Connect target string to record in MRU history (zero passwords).
+    pub quick_connect_target: Option<String>,
     /// Open Add Host modal.
     pub open_add_host: Option<AddHostRequest>,
     /// Open Edit Host modal for a saved host ID.
     pub open_edit_host: Option<String>,
+    /// Move saved host `(host_id, target_folder)` cleanly without opening the full modal.
+    pub move_host_folder: Option<(String, String)>,
+    /// Delete saved host by ID from `hosts.toml`.
+    pub delete_host: Option<String>,
+    /// Open Add Credential modal for a reusable named credential.
+    pub open_add_credential: bool,
+    /// Open Edit Credential modal for a saved credential ID.
+    pub open_edit_credential: Option<String>,
     /// Add a read-only `.rdp` folder to `hosts.toml::rdp_watch_dirs`.
     pub add_watch_dir: Option<PathBuf>,
     /// Remove a read-only `.rdp` folder from `hosts.toml::rdp_watch_dirs`.
@@ -60,87 +81,168 @@ pub struct SidebarActions {
     pub refresh_hyperv_vms: bool,
     /// Open the `Ctrl+K` fuzzy Quick Switcher modal.
     pub open_quick_switcher: bool,
+    /// Open the Pinned TLS Certificates manager modal.
+    pub open_certs_dialog: bool,
+    /// Open the Diagnostics & Connection Inspector modal.
+    pub open_diagnostics_dialog: bool,
+    /// Current rendered width of the sidebar panel for persisting resized width.
+    pub sidebar_width_px: Option<f32>,
 }
 
 /// Renders the left collapsible host sidebar.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn render_sidebar(
     root_ui: &mut egui::Ui,
     library: &HostLibrary,
+    open_tabs: &[TabModel],
     rdp_snapshot: &RdpWatchSnapshot,
     hyperv_state: &mut HyperVDiscoveryState,
     state: &mut SidebarState,
+    initial_width: f32,
+    recent_quick_connects: &[String],
+    pinned_cert_count: usize,
     owner_hwnd: Option<isize>,
+    palette: UiPalette,
+    brand_icon: Option<&TextureHandle>,
     actions: &mut SidebarActions,
 ) {
-    egui::Panel::left("host_sidebar")
-        .default_size(276.0)
-        .min_size(224.0)
-        .max_size(460.0)
+    let panel_frame = egui::Frame::new()
+        .fill(palette.sidebar_bg)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .inner_margin(Margin::symmetric(10, 10));
+
+    let panel_resp = egui::Panel::left("host_sidebar")
+        .default_size(initial_width.clamp(200.0, 440.0))
+        .min_size(200.0)
+        .max_size(440.0)
         .resizable(true)
+        .frame(panel_frame)
         .show(root_ui, |ui| {
-            render_header(ui, actions);
+            render_header(ui, palette, brand_icon, actions);
             render_error_banner(ui, &mut state.library_error_banner);
-            render_quick_connect(ui, &mut state.quick_connect_input, actions);
+            render_quick_connect(
+                ui,
+                &mut state.quick_connect_input,
+                recent_quick_connects,
+                palette,
+                actions,
+            );
             ui.add_space(6.0);
             ui.separator();
-            ui.add_space(4.0);
-            render_search_and_tags(ui, library, state);
-            ui.add_space(4.0);
+            ui.add_space(5.0);
+            render_search_and_tags(ui, library, state, palette);
+            ui.add_space(5.0);
             ui.separator();
+            ui.add_space(4.0);
 
+            let scroll_max_h = (ui.available_height() - 44.0).max(120.0);
             egui::ScrollArea::vertical()
                 .id_salt("sidebar_scroll")
+                .max_height(scroll_max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    render_saved_hosts_section(ui, library, state, actions);
-                    ui.add_space(10.0);
+                    render_saved_hosts_section(ui, library, open_tabs, state, palette, actions);
+                    ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    render_watched_rdp_section(
+                    render_credentials_section(ui, library, &state.search_input, palette, actions);
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    render_watched_rdp_collapsible(
                         ui,
                         library,
                         rdp_snapshot,
                         state,
                         owner_hwnd,
+                        palette,
                         actions,
                     );
                     #[cfg(windows)]
                     {
-                        ui.add_space(10.0);
+                        ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
-                        render_hyperv_section(ui, hyperv_state, &state.search_input, actions);
+                        render_hyperv_collapsible(
+                            ui,
+                            hyperv_state,
+                            &state.search_input,
+                            palette,
+                            actions,
+                        );
                     }
                     #[cfg(not(windows))]
                     {
                         let _ = hyperv_state;
                     }
                 });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let cert_lbl = if pinned_cert_count > 0 {
+                    format!("TLS Certs ({pinned_cert_count})")
+                } else {
+                    "TLS Certs".to_owned()
+                };
+                if ui
+                    .small_button(
+                        RichText::new(cert_lbl)
+                            .small()
+                            .color(palette.text_secondary),
+                    )
+                    .on_hover_text("Inspect or revoke pinned TLS certificates (known_certs.toml)")
+                    .clicked()
+                {
+                    actions.open_certs_dialog = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(
+                            RichText::new("Diagnostics")
+                                .small()
+                                .color(palette.text_secondary),
+                        )
+                        .on_hover_text("Inspect GPU, H.264, session stats & copy redacted report")
+                        .clicked()
+                    {
+                        actions.open_diagnostics_dialog = true;
+                    }
+                });
+            });
         });
+
+    actions.sidebar_width_px = Some(panel_resp.response.rect.width());
 }
 
-fn render_header(ui: &mut egui::Ui, actions: &mut SidebarActions) {
+fn render_header(
+    ui: &mut egui::Ui,
+    palette: UiPalette,
+    brand_icon: Option<&TextureHandle>,
+    actions: &mut SidebarActions,
+) {
     ui.horizontal(|ui| {
-        ui.heading("RDPTab");
+        if let Some(tex) = brand_icon {
+            ui.image((tex.id(), Vec2::splat(22.0)));
+        }
+        ui.label(
+            RichText::new("RDPTab")
+                .size(16.0)
+                .strong()
+                .color(palette.text_primary),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .small_button("+ Host")
+                .add(primary_button("+ Host", palette))
                 .on_hover_text("Add a saved host to hosts.toml")
                 .clicked()
             {
                 actions.open_add_host = Some(AddHostRequest::Blank);
             }
-            if ui
-                .small_button("Ctrl+K")
-                .on_hover_text("Open fuzzy Quick Switcher (Ctrl+K)")
-                .clicked()
-            {
-                actions.open_quick_switcher = true;
-            }
         });
     });
-    ui.add_space(2.0);
+    ui.add_space(6.0);
 }
 
 fn render_error_banner(ui: &mut egui::Ui, error_banner: &mut Option<String>) {
@@ -169,11 +271,40 @@ fn render_error_banner(ui: &mut egui::Ui, error_banner: &mut Option<String>) {
 fn render_quick_connect(
     ui: &mut egui::Ui,
     quick_connect_input: &mut String,
+    recent_quick_connects: &[String],
+    palette: UiPalette,
     actions: &mut SidebarActions,
 ) {
-    ui.label(RichText::new("Quick Connect").small().strong());
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("QUICK CONNECT")
+                .small()
+                .strong()
+                .color(palette.text_muted),
+        );
+        if !recent_quick_connects.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button(
+                    RichText::new("Recent")
+                        .small()
+                        .color(palette.text_secondary),
+                    |ui| {
+                        for recent in recent_quick_connects {
+                            if ui.button(recent).clicked() {
+                                if let Some(entry) = HostEntry::from_quick_connect(recent) {
+                                    actions.quick_connect_target = Some(recent.clone());
+                                    actions.connect_host = Some(entry);
+                                }
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+            });
+        }
+    });
     let resp = ui.add_sized(
-        Vec2::new(ui.available_width(), 24.0),
+        Vec2::new(ui.available_width(), 26.0),
         egui::TextEdit::singleline(quick_connect_input).hint_text("user@host[:3389]"),
     );
     let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -183,11 +314,12 @@ fn render_quick_connect(
         let parsed = HostEntry::from_quick_connect(quick_connect_input);
         let can_connect = parsed.is_some();
         let connect_clicked = ui
-            .add_enabled(can_connect, egui::Button::new("Connect"))
+            .add_enabled(can_connect, primary_button("Connect", palette))
             .clicked();
         if (enter_pressed || connect_clicked)
             && let Some(entry) = parsed.clone()
         {
+            actions.quick_connect_target = Some(quick_connect_input.trim().to_owned());
             actions.connect_host = Some(entry);
             quick_connect_input.clear();
         }
@@ -203,7 +335,12 @@ fn render_quick_connect(
     });
 }
 
-fn render_search_and_tags(ui: &mut egui::Ui, library: &HostLibrary, state: &mut SidebarState) {
+fn render_search_and_tags(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    state: &mut SidebarState,
+    palette: UiPalette,
+) {
     ui.horizontal(|ui| {
         let width = if state.search_input.is_empty() {
             ui.available_width()
@@ -211,9 +348,9 @@ fn render_search_and_tags(ui: &mut egui::Ui, library: &HostLibrary, state: &mut 
             (ui.available_width() - 26.0).max(80.0)
         };
         ui.add_sized(
-            Vec2::new(width, 22.0),
+            Vec2::new(width, 24.0),
             egui::TextEdit::singleline(&mut state.search_input)
-                .hint_text("Filter hosts, folders, #tags, .rdp…"),
+                .hint_text("Filter hosts, creds, #tags, .rdp…"),
         );
         if !state.search_input.is_empty()
             && ui.small_button("×").on_hover_text("Clear filter").clicked()
@@ -236,13 +373,21 @@ fn render_search_and_tags(ui: &mut egui::Ui, library: &HostLibrary, state: &mut 
                 let btn = egui::Button::new(RichText::new(label).small().color(if active {
                     Color32::WHITE
                 } else {
-                    Color32::from_rgb(147, 197, 253)
+                    palette.accent_glow
                 }))
                 .fill(if active {
-                    Color32::from_rgb(37, 99, 235)
+                    palette.accent
                 } else {
-                    Color32::from_rgb(30, 41, 59)
+                    palette.card_bg
                 })
+                .stroke(Stroke::new(
+                    1.0,
+                    if active {
+                        palette.accent_glow
+                    } else {
+                        palette.border_subtle
+                    },
+                ))
                 .corner_radius(CornerRadius::same(10));
                 if ui.add(btn).clicked() {
                     if active {
@@ -256,18 +401,105 @@ fn render_search_and_tags(ui: &mut egui::Ui, library: &HostLibrary, state: &mut 
     }
 }
 
+fn host_live_status_color(
+    host: &HostEntry,
+    open_tabs: &[TabModel],
+    palette: UiPalette,
+) -> (Color32, &'static str) {
+    let matching_tab = open_tabs
+        .iter()
+        .find(|t| t.host.id == host.id || t.host.endpoint().eq_ignore_ascii_case(&host.endpoint()));
+    if let Some(tab) = matching_tab {
+        return match tab.status {
+            TabStatus::Live { .. } => (palette.success, "Active live session"),
+            TabStatus::AwaitingCredentials
+            | TabStatus::AwaitingTlsTrust
+            | TabStatus::Connecting
+            | TabStatus::Reconnecting { .. } => (palette.warning, "Connecting…"),
+            TabStatus::Failed { .. } => (palette.danger, "Last attempt failed"),
+            TabStatus::Disconnected { .. } => (palette.text_muted, "Disconnected tab"),
+        };
+    }
+    match host.transport {
+        TransportKind::HyperVVmConnect { .. } => (palette.accent_glow, "Hyper-V VMConnect"),
+        TransportKind::Standard => (palette.border_strong, "Saved RDP host"),
+    }
+}
+
+fn paint_tree_chevron(painter: &egui::Painter, center: Pos2, is_open: bool, color: Color32) {
+    let pts = if is_open {
+        // Downward-pointing crisp chevron triangle
+        vec![
+            Pos2::new(center.x - 4.0, center.y - 2.0),
+            Pos2::new(center.x + 4.0, center.y - 2.0),
+            Pos2::new(center.x, center.y + 3.0),
+        ]
+    } else {
+        // Right-pointing crisp chevron triangle
+        vec![
+            Pos2::new(center.x - 2.0, center.y - 4.0),
+            Pos2::new(center.x + 3.0, center.y),
+            Pos2::new(center.x - 2.0, center.y + 4.0),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn render_section_tree_toggle(
+    ui: &mut egui::Ui,
+    is_open: bool,
+    title: &str,
+    palette: UiPalette,
+) -> bool {
+    let galley = ui.painter().layout_no_wrap(
+        title.to_owned(),
+        egui::FontId::proportional(11.5),
+        palette.text_secondary,
+    );
+    let total_w = 16.0 + galley.size().x + 4.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 22.0), Sense::click());
+    let fg = if resp.hovered() {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    paint_tree_chevron(
+        ui.painter(),
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        is_open,
+        fg,
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 16.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(11.5),
+        fg,
+    );
+    resp.clicked()
+}
+
 fn render_saved_hosts_section(
     ui: &mut egui::Ui,
     library: &HostLibrary,
+    open_tabs: &[TabModel],
     state: &mut SidebarState,
+    palette: UiPalette,
     actions: &mut SidebarActions,
 ) {
+    let header_id = ui.make_persistent_id("sidebar_tree_connections_root");
+    let mut cs =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), header_id, true);
+
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("Saved Hosts ({})", library.hosts.len()))
-                .small()
-                .strong(),
-        );
+        if render_section_tree_toggle(
+            ui,
+            cs.is_open(),
+            &format!("CONNECTIONS ({})", library.hosts.len()),
+            palette,
+        ) {
+            cs.toggle(ui);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("+")
@@ -278,145 +510,525 @@ fn render_saved_hosts_section(
             }
         });
     });
-    ui.add_space(2.0);
 
-    if library.hosts.is_empty() {
-        ui.label(
-            RichText::new("No saved hosts in hosts.toml yet.")
-                .small()
-                .weak(),
-        );
-        if ui.small_button("+ Add First Host").clicked() {
-            actions.open_add_host = Some(AddHostRequest::Blank);
+    cs.show_body_unindented(ui, |ui| {
+        ui.add_space(2.0);
+        if library.hosts.is_empty() {
+            ui.label(
+                RichText::new("No saved connections yet.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            if ui.small_button("+ Add First Host").clicked() {
+                actions.open_add_host = Some(AddHostRequest::Blank);
+            }
+            return;
         }
-        return;
-    }
 
-    let tree = library.folder_tree(&state.search_input, state.selected_tag.as_deref());
-    if tree.is_empty() {
-        ui.label(
-            RichText::new("No saved hosts match the current filter.")
-                .small()
-                .weak(),
-        );
-        if ui.small_button("Clear Filter").clicked() {
-            state.search_input.clear();
-            state.selected_tag = None;
+        let tree = library.folder_tree(&state.search_input, state.selected_tag.as_deref());
+        if tree.is_empty() {
+            ui.label(
+                RichText::new("No connections match the filter.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            if ui.small_button("Clear Filter").clicked() {
+                state.search_input.clear();
+                state.selected_tag = None;
+            }
+            return;
         }
-        return;
-    }
 
-    let force_open = !state.search_input.trim().is_empty() || state.selected_tag.is_some();
-    for child in &tree.children {
-        render_folder_node(ui, child, force_open, actions);
-    }
-    for host in &tree.hosts {
-        render_saved_host_row(ui, host, actions);
-    }
-}
-
-fn render_folder_node(
-    ui: &mut egui::Ui,
-    node: &FolderNode,
-    force_open: bool,
-    actions: &mut SidebarActions,
-) {
-    let header_text = format!("{} ({})", node.name, node.total_hosts());
-    let mut header = egui::CollapsingHeader::new(RichText::new(header_text).strong())
-        .id_salt(("host_folder", &node.full_path))
-        .default_open(true);
-    if force_open {
-        header = header.open(Some(true));
-    }
-    header.show(ui, |ui| {
-        for child in &node.children {
-            render_folder_node(ui, child, force_open, actions);
+        let force_open = !state.search_input.trim().is_empty() || state.selected_tag.is_some();
+        for child in &tree.children {
+            render_folder_node(
+                ui, library, open_tabs, child, 0, force_open, palette, actions,
+            );
         }
-        for host in &node.hosts {
-            render_saved_host_row(ui, host, actions);
+        for host in &tree.hosts {
+            render_saved_host_row(ui, library, open_tabs, host, 0, palette, actions);
         }
     });
 }
 
-fn render_saved_host_row(ui: &mut egui::Ui, host: &HostEntry, actions: &mut SidebarActions) {
-    egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 120))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut detail_parts = vec![host.endpoint()];
-                if let Some(u) = &host.username {
-                    detail_parts.insert(0, u.clone());
-                }
-                if host.gateway.is_some() {
-                    detail_parts.push("GW".to_owned());
-                }
-                if matches!(host.transport, TransportKind::HyperVVmConnect { .. }) {
-                    detail_parts.push("HV".to_owned());
-                }
-                if !host.shared_folders.is_empty() {
-                    detail_parts.push(format!("{} dir", host.shared_folders.len()));
-                }
+#[allow(clippy::too_many_arguments)]
+fn render_folder_node(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    open_tabs: &[TabModel],
+    node: &FolderNode,
+    depth: usize,
+    force_open: bool,
+    palette: UiPalette,
+    actions: &mut SidebarActions,
+) {
+    let folder_id = ui.make_persistent_id(("host_tree_folder", &node.full_path));
+    let mut cs =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), folder_id, true);
+    if force_open {
+        cs.set_open(true);
+    }
 
-                let btn_w = (ui.available_width() - 38.0).max(80.0);
-                ui.vertical(|ui| {
-                    ui.set_width(btn_w);
-                    let connect_resp = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(&host.name).strong().color(Color32::WHITE),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text(format!("Connect to {}", host.endpoint()));
-                    if connect_resp.clicked() {
-                        actions.connect_host = Some(host.clone());
-                    }
-                    ui.label(RichText::new(detail_parts.join(" · ")).small().weak());
-                    if !host.tags.is_empty() {
-                        let tag_line = host
-                            .tags
-                            .iter()
-                            .map(|t| format!("#{t}"))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        ui.label(
-                            RichText::new(tag_line)
-                                .small()
-                                .color(Color32::from_rgb(125, 211, 252)),
-                        );
-                    }
-                });
+    #[allow(clippy::cast_precision_loss)]
+    let indent_px = depth as f32 * 14.0;
+    let row_h = 25.0;
+    let row_w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("Edit")
-                        .on_hover_text("Edit or delete this saved host")
-                        .clicked()
-                    {
-                        actions.open_edit_host = Some(host.id.clone());
-                    }
-                });
-            });
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), palette.card_hover_bg);
+    }
+    paint_tree_guides(ui, rect, depth, palette);
+
+    let chevron_cx = rect.left() + indent_px + 10.0;
+    paint_tree_chevron(
+        ui.painter(),
+        Pos2::new(chevron_cx, rect.center().y),
+        cs.is_open(),
+        palette.text_secondary,
+    );
+    ui.painter().text(
+        Pos2::new(chevron_cx + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &node.name,
+        egui::FontId::proportional(13.0),
+        palette.text_primary,
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 8.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{}", node.total_hosts()),
+        egui::FontId::monospace(11.0),
+        palette.text_muted,
+    );
+
+    if resp.clicked() {
+        cs.toggle(ui);
+    }
+    let total_in_folder = node.total_hosts();
+    resp.on_hover_text("Click to expand/collapse · Right-click to connect all")
+        .context_menu(|ui| {
+            if total_in_folder > 0
+                && ui
+                    .button(format!("Connect All ({total_in_folder})"))
+                    .clicked()
+            {
+                actions.connect_folder = Some(node.full_path.clone());
+                ui.close();
+            }
+            if ui.button("New Host in Folder…").clicked() {
+                let mut prefill = HostEntry::from_quick_connect("server.local")
+                    .unwrap_or_else(|| HostEntry::from_quick_connect("localhost").expect("valid"));
+                prefill.id.clear();
+                prefill.name.clear();
+                prefill.address.clear();
+                prefill.folder.clone_from(&node.full_path);
+                actions.open_add_host = Some(AddHostRequest::Prefilled(Box::new(prefill)));
+                ui.close();
+            }
         });
-    ui.add_space(3.0);
+
+    cs.show_body_unindented(ui, |ui| {
+        for child in &node.children {
+            render_folder_node(
+                ui,
+                library,
+                open_tabs,
+                child,
+                depth + 1,
+                force_open,
+                palette,
+                actions,
+            );
+        }
+        for host in &node.hosts {
+            render_saved_host_row(ui, library, open_tabs, host, depth + 1, palette, actions);
+        }
+    });
 }
 
-fn render_watched_rdp_section(
+fn paint_tree_guides(ui: &egui::Ui, rect: Rect, depth: usize, palette: UiPalette) {
+    let painter = ui.painter();
+    for lvl in 0..depth {
+        #[allow(clippy::cast_precision_loss)]
+        let x = rect.left() + (lvl as f32) * 14.0 + 10.0;
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0, palette.border_subtle),
+        );
+    }
+}
+
+fn format_host_hover_tooltip(
+    host: &HostEntry,
+    linked_cred: Option<&CredentialEntry>,
+    has_open_tab: bool,
+) -> String {
+    let mut lines = vec![format!("{}  ({})", host.name, host.endpoint())];
+    if let Some(cred) = linked_cred {
+        lines.push(format!(
+            "Credential: {} ({})",
+            cred.name,
+            cred.account_display()
+        ));
+    } else if let Some(u) = &host.username {
+        lines.push(format!("Username: {u}"));
+    }
+    if let Some(gw) = &host.gateway {
+        lines.push(format!("RD Gateway: {gw}"));
+    }
+    if matches!(host.transport, TransportKind::HyperVVmConnect { .. }) {
+        lines.push("Transport: Hyper-V VMConnect".to_owned());
+    }
+    if !host.tags.is_empty() {
+        let tag_str = host
+            .tags
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!("Tags: {tag_str}"));
+    }
+    if has_open_tab {
+        lines.push("Click to focus open tab · Right-click for New Tab / options".to_owned());
+    } else {
+        lines.push("Click to connect · Right-click for options".to_owned());
+    }
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn render_saved_host_row(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    open_tabs: &[TabModel],
+    host: &HostEntry,
+    depth: usize,
+    palette: UiPalette,
+    actions: &mut SidebarActions,
+) {
+    let linked_cred = host
+        .credential_id
+        .as_deref()
+        .and_then(|id| library.credential_by_id(id));
+    let (dot_color, _status_label) = host_live_status_color(host, open_tabs, palette);
+    let has_open_tab = open_tabs.iter().any(|t| {
+        (!host.id.is_empty() && t.host.id == host.id)
+            || (t.host.endpoint().eq_ignore_ascii_case(&host.endpoint())
+                && t.host.transport == host.transport)
+    });
+    let tooltip = format_host_hover_tooltip(host, linked_cred, has_open_tab);
+
+    #[allow(clippy::cast_precision_loss)]
+    let indent_px = depth as f32 * 14.0;
+    let row_h = 26.0;
+    let total_w = ui.available_width();
+    let edit_w = 34.0;
+    let main_w = (total_w - edit_w - 4.0).max(96.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(main_w, row_h), Sense::click());
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), palette.card_hover_bg);
+        }
+        paint_tree_guides(ui, rect, depth, palette);
+
+        let dot_cx = rect.left() + indent_px + 12.0;
+        ui.painter()
+            .circle_filled(Pos2::new(dot_cx, rect.center().y), 3.6, dot_color);
+
+        let text_x = dot_cx + 10.0;
+        let clip_rect = Rect::from_min_max(
+            Pos2::new(text_x, rect.top()),
+            Pos2::new(rect.right() - 4.0, rect.bottom()),
+        );
+        let text_painter = ui.painter().with_clip_rect(clip_rect);
+        let name_galley = text_painter.layout_no_wrap(
+            host.name.clone(),
+            egui::FontId::proportional(13.0),
+            palette.text_primary,
+        );
+        let name_w = name_galley.size().x;
+        text_painter.galley(
+            Pos2::new(text_x, rect.center().y - name_galley.size().y * 0.5),
+            name_galley,
+            palette.text_primary,
+        );
+
+        let badge_text = linked_cred.map(|c| c.name.as_str()).or_else(|| {
+            if matches!(host.transport, TransportKind::HyperVVmConnect { .. }) {
+                Some("HV")
+            } else if host.gateway.is_some() {
+                Some("GW")
+            } else {
+                None
+            }
+        });
+        if let Some(badge) = badge_text {
+            let badge_x = text_x + name_w + 8.0;
+            if badge_x + 28.0 < rect.right() {
+                text_painter.text(
+                    Pos2::new(rect.right() - 4.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    badge,
+                    egui::FontId::proportional(11.0),
+                    palette.accent_glow,
+                );
+            }
+        }
+
+        if resp.clicked() {
+            actions.connect_host = Some(host.clone());
+        }
+        let all_folders = library.all_folders();
+        resp.on_hover_text(tooltip).context_menu(|ui| {
+            if has_open_tab {
+                if ui.button("Focus Open Tab").clicked() {
+                    actions.connect_host = Some(host.clone());
+                    ui.close();
+                }
+                if ui.button("Open New Session Tab").clicked() {
+                    actions.connect_new_tab_host = Some(host.clone());
+                    ui.close();
+                }
+            } else if ui.button("Connect").clicked() {
+                actions.connect_host = Some(host.clone());
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Edit Host…").clicked() {
+                actions.open_edit_host = Some(host.id.clone());
+                ui.close();
+            }
+            if ui.button("Duplicate Host…").clicked() {
+                let mut dup = host.clone();
+                dup.id.clear();
+                dup.name = format!("{} (Copy)", host.name);
+                actions.open_add_host = Some(AddHostRequest::Prefilled(Box::new(dup)));
+                ui.close();
+            }
+            if !all_folders.is_empty() || !host.folder.is_empty() {
+                ui.menu_button("Move to Folder", |ui| {
+                    if !host.folder.is_empty() && ui.button("(Top Level)").clicked() {
+                        actions.move_host_folder = Some((host.id.clone(), String::new()));
+                        ui.close();
+                    }
+                    for folder in &all_folders {
+                        if !folder.eq_ignore_ascii_case(&host.folder) && ui.button(folder).clicked()
+                        {
+                            actions.move_host_folder = Some((host.id.clone(), folder.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            if ui
+                .button(RichText::new("Delete Host").color(palette.danger))
+                .clicked()
+            {
+                actions.delete_host = Some(host.id.clone());
+                ui.close();
+            }
+        });
+
+        if ui
+            .add_sized(
+                Vec2::new(edit_w, 22.0),
+                egui::Button::new(RichText::new("Edit").small().color(palette.text_muted))
+                    .frame(false),
+            )
+            .on_hover_text("Edit or delete this connection")
+            .clicked()
+        {
+            actions.open_edit_host = Some(host.id.clone());
+        }
+    });
+}
+
+fn render_credentials_section(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    search_input: &str,
+    palette: UiPalette,
+    actions: &mut SidebarActions,
+) {
+    let header_id = ui.make_persistent_id("sidebar_tree_credentials_root");
+    let mut cs =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), header_id, true);
+
+    ui.horizontal(|ui| {
+        if render_section_tree_toggle(
+            ui,
+            cs.is_open(),
+            &format!("CREDENTIALS ({})", library.credentials.len()),
+            palette,
+        ) {
+            cs.toggle(ui);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("+ Cred")
+                .on_hover_text(
+                    "Save a reusable credential in OS Credential Manager for any RDP host",
+                )
+                .clicked()
+            {
+                actions.open_add_credential = true;
+            }
+        });
+    });
+
+    cs.show_body_unindented(ui, |ui| {
+        ui.add_space(2.0);
+        if library.credentials.is_empty() {
+            ui.label(
+                RichText::new("Save reusable accounts here and assign them to any host.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            return;
+        }
+
+        let matched = library.search_credentials(search_input);
+        if matched.is_empty() {
+            ui.label(
+                RichText::new("No saved credentials match the filter.")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            return;
+        }
+
+        for cred in matched {
+            render_credential_row(ui, library, cred, palette, actions);
+        }
+    });
+}
+
+fn render_credential_row(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    cred: &CredentialEntry,
+    palette: UiPalette,
+    actions: &mut SidebarActions,
+) {
+    let usage_count = library.hosts_using_credential(&cred.id);
+    let row_h = 26.0;
+    let total_w = ui.available_width();
+    let edit_w = 34.0;
+    let main_w = (total_w - edit_w - 4.0).max(96.0);
+    let tooltip = format!(
+        "{}\nAccount: {}\nLinked to {} saved host{}\nClick to edit or rotate password",
+        cred.name,
+        cred.account_display(),
+        usage_count,
+        if usage_count == 1 { "" } else { "s" }
+    );
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(main_w, row_h), Sense::click());
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), palette.card_hover_bg);
+        }
+
+        let dot_cx = rect.left() + 12.0;
+        ui.painter()
+            .circle_filled(Pos2::new(dot_cx, rect.center().y), 3.4, palette.accent_glow);
+
+        let text_x = dot_cx + 10.0;
+        let clip_rect = Rect::from_min_max(
+            Pos2::new(text_x, rect.top()),
+            Pos2::new(rect.right() - 4.0, rect.bottom()),
+        );
+        let text_painter = ui.painter().with_clip_rect(clip_rect);
+        let label_galley = text_painter.layout_no_wrap(
+            cred.name.clone(),
+            egui::FontId::proportional(13.0),
+            palette.accent_glow,
+        );
+        let label_w = label_galley.size().x;
+        text_painter.galley(
+            Pos2::new(text_x, rect.center().y - label_galley.size().y * 0.5),
+            label_galley,
+            palette.accent_glow,
+        );
+
+        let right_meta = if usage_count > 0 {
+            format!("{} ({usage_count})", cred.account_display())
+        } else {
+            cred.account_display()
+        };
+        if text_x + label_w + 24.0 < rect.right() {
+            text_painter.text(
+                Pos2::new(rect.right() - 4.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                right_meta,
+                egui::FontId::proportional(11.0),
+                palette.text_muted,
+            );
+        }
+
+        if resp.clicked() {
+            actions.open_edit_credential = Some(cred.id.clone());
+        }
+        resp.on_hover_text(tooltip).context_menu(|ui| {
+            if ui.button("Edit / Rotate Password…").clicked() {
+                actions.open_edit_credential = Some(cred.id.clone());
+                ui.close();
+            }
+        });
+
+        if ui
+            .add_sized(
+                Vec2::new(edit_w, 22.0),
+                egui::Button::new(RichText::new("Edit").small().color(palette.text_muted))
+                    .frame(false),
+            )
+            .on_hover_text("Edit, rotate password, or delete this credential")
+            .clicked()
+        {
+            actions.open_edit_credential = Some(cred.id.clone());
+        }
+    });
+}
+
+fn render_watched_rdp_collapsible(
     ui: &mut egui::Ui,
     library: &HostLibrary,
     rdp_snapshot: &RdpWatchSnapshot,
     state: &mut SidebarState,
     owner_hwnd: Option<isize>,
+    palette: UiPalette,
     actions: &mut SidebarActions,
 ) {
+    let header_id = ui.make_persistent_id("sidebar_tree_watched_rdp_root");
+    let default_open = !library.rdp_watch_dirs.is_empty();
+    let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        header_id,
+        default_open,
+    );
+    if state.show_add_watch_input
+        || (!state.search_input.trim().is_empty() && rdp_snapshot.total_rdp_files() > 0)
+    {
+        cs.set_open(true);
+    }
+
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("Watched .rdp ({})", rdp_snapshot.total_rdp_files()))
-                .small()
-                .strong(),
-        );
+        if render_section_tree_toggle(
+            ui,
+            cs.is_open(),
+            &format!("WATCHED .RDP ({})", rdp_snapshot.total_rdp_files()),
+            palette,
+        ) {
+            cs.toggle(ui);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("+ Watch")
@@ -424,6 +1036,9 @@ fn render_watched_rdp_section(
                 .clicked()
             {
                 state.show_add_watch_input = !state.show_add_watch_input;
+                if state.show_add_watch_input {
+                    cs.set_open(true);
+                }
             }
             if !library.rdp_watch_dirs.is_empty()
                 && ui
@@ -436,6 +1051,76 @@ fn render_watched_rdp_section(
         });
     });
 
+    cs.show_body_unindented(ui, |ui| {
+        render_watched_rdp_body(ui, library, rdp_snapshot, state, owner_hwnd, actions);
+    });
+}
+
+#[cfg(windows)]
+fn render_hyperv_collapsible(
+    ui: &mut egui::Ui,
+    hyperv_state: &mut HyperVDiscoveryState,
+    search_input: &str,
+    palette: UiPalette,
+    actions: &mut SidebarActions,
+) {
+    let header_id = ui.make_persistent_id("sidebar_tree_hyperv_root");
+    let mut cs = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        header_id,
+        false,
+    );
+    if !hyperv_state.vms.is_empty() || hyperv_state.loading {
+        cs.set_open(true);
+    }
+
+    ui.horizontal(|ui| {
+        let count_str = if hyperv_state.vms.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", hyperv_state.vms.len())
+        };
+        if render_section_tree_toggle(
+            ui,
+            cs.is_open(),
+            &format!("HYPER-V VMS{count_str}"),
+            palette,
+        ) {
+            cs.toggle(ui);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    !hyperv_state.loading,
+                    egui::Button::new(if hyperv_state.loading {
+                        "Scanning…"
+                    } else {
+                        "Scan"
+                    })
+                    .small(),
+                )
+                .on_hover_text("Discover local or remote Hyper-V VMs via native WMI")
+                .clicked()
+            {
+                cs.set_open(true);
+                actions.refresh_hyperv_vms = true;
+            }
+        });
+    });
+
+    cs.show_body_unindented(ui, |ui| {
+        render_hyperv_section(ui, hyperv_state, search_input, actions);
+    });
+}
+
+fn render_watched_rdp_body(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    rdp_snapshot: &RdpWatchSnapshot,
+    state: &mut SidebarState,
+    owner_hwnd: Option<isize>,
+    actions: &mut SidebarActions,
+) {
     ui.label(
         RichText::new("Read-only import · preserves rdpsign.exe (edit in RdpCraft)")
             .small()

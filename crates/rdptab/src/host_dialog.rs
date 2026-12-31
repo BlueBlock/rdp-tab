@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rdptab_core::{
-    AuthMode, HostEntry, ScaleMode, TransportKind, hosts::split_host_port, normalize_folder_path,
-    normalize_tags,
+    AuthMode, CredentialEntry, HostEntry, ScaleMode, TransportKind, hosts::split_host_port,
+    normalize_folder_path, normalize_tags,
 };
 use rdptab_platform::{native_folder_picker_available, pick_folder};
 
@@ -50,6 +50,10 @@ pub struct HostEditorDialogState {
     pub username: String,
     /// Optional domain / workgroup.
     pub domain: String,
+    /// Optional ID of a named reusable credential from `hosts.toml`.
+    pub credential_id: Option<String>,
+    /// Reusable credentials available for assignment in the dropdown.
+    pub available_credentials: Vec<CredentialEntry>,
     /// Optional RD Gateway (`MS-TSGU`) hostname.
     pub gateway: String,
     /// Preferred authentication mode.
@@ -83,9 +87,18 @@ pub struct HostEditorDialogState {
 
 impl HostEditorDialogState {
     /// Creates an Add Host modal, optionally pre-filled from a Quick Connect or `.rdp` entry.
-    pub fn new_add(prefill: Option<&HostEntry>, existing_folders: Vec<String>) -> Self {
+    pub fn new_add(
+        prefill: Option<&HostEntry>,
+        existing_folders: Vec<String>,
+        available_credentials: Vec<CredentialEntry>,
+    ) -> Self {
         let mut state = match prefill {
-            Some(entry) => Self::from_entry(HostEditorMode::Add, entry, existing_folders),
+            Some(entry) => Self::from_entry(
+                HostEditorMode::Add,
+                entry,
+                existing_folders,
+                available_credentials,
+            ),
             None => Self {
                 mode: HostEditorMode::Add,
                 name: String::new(),
@@ -94,6 +107,8 @@ impl HostEditorDialogState {
                 port_text: "3389".to_owned(),
                 username: String::new(),
                 domain: String::new(),
+                credential_id: None,
+                available_credentials,
                 gateway: String::new(),
                 auth: AuthMode::SspiSso,
                 scale_mode: ScaleMode::FitResize,
@@ -119,17 +134,27 @@ impl HostEditorDialogState {
     }
 
     /// Creates an Edit Host modal populated from an existing saved host.
-    pub fn new_edit(entry: &HostEntry, existing_folders: Vec<String>) -> Self {
+    pub fn new_edit(
+        entry: &HostEntry,
+        existing_folders: Vec<String>,
+        available_credentials: Vec<CredentialEntry>,
+    ) -> Self {
         Self::from_entry(
             HostEditorMode::Edit {
                 original_id: entry.id.clone(),
             },
             entry,
             existing_folders,
+            available_credentials,
         )
     }
 
-    fn from_entry(mode: HostEditorMode, entry: &HostEntry, existing_folders: Vec<String>) -> Self {
+    fn from_entry(
+        mode: HostEditorMode,
+        entry: &HostEntry,
+        existing_folders: Vec<String>,
+        available_credentials: Vec<CredentialEntry>,
+    ) -> Self {
         let (is_vmconnect, vm_id, vm_enhanced) = match &entry.transport {
             TransportKind::Standard => (false, String::new(), true),
             TransportKind::HyperVVmConnect {
@@ -145,6 +170,8 @@ impl HostEditorDialogState {
             port_text: entry.port.to_string(),
             username: entry.username.clone().unwrap_or_default(),
             domain: entry.domain.clone().unwrap_or_default(),
+            credential_id: entry.credential_id.clone(),
+            available_credentials,
             gateway: entry.gateway.clone().unwrap_or_default(),
             auth: entry.auth,
             scale_mode: entry.scale_mode,
@@ -222,6 +249,12 @@ impl HostEditorDialogState {
 
         let username = trimmed_nonempty(&self.username);
         let domain = trimmed_nonempty(&self.domain);
+        let credential_id = self
+            .credential_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let gateway = trimmed_nonempty(&self.gateway);
 
         Ok(HostEntry {
@@ -232,6 +265,7 @@ impl HostEditorDialogState {
             port,
             username,
             domain,
+            credential_id,
             gateway,
             auth: self.auth,
             scale_mode: self.scale_mode,
@@ -302,6 +336,43 @@ impl HostEditorDialogState {
         }
     }
 
+    fn render_saved_credential_row(&mut self, ui: &mut egui::Ui) {
+        ui.label("Saved Credential:");
+        let selected_cred_label = match self.credential_id.as_deref() {
+            Some(id) => self
+                .available_credentials
+                .iter()
+                .find(|c| c.id == id)
+                .map_or_else(
+                    || format!("Missing ({id})"),
+                    |c| format!("{} ({})", c.name, c.account_display()),
+                ),
+            None => "None (per-host / prompt)".to_owned(),
+        };
+        ui.vertical(|ui| {
+            egui::ComboBox::from_id_salt("host_editor_saved_cred")
+                .width(350.0)
+                .selected_text(selected_cred_label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.credential_id, None, "None (per-host / prompt)");
+                    for cred in &self.available_credentials {
+                        let label = format!("{} ({})", cred.name, cred.account_display());
+                        ui.selectable_value(&mut self.credential_id, Some(cred.id.clone()), label);
+                    }
+                });
+            if self.available_credentials.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Tip: add reusable accounts in the left sidebar under Credentials.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+        });
+        ui.end_row();
+    }
+
     fn render_connection_fields(&mut self, ui: &mut egui::Ui) {
         egui::Grid::new("host_editor_conn_grid")
             .num_columns(2)
@@ -353,19 +424,32 @@ impl HostEditorDialogState {
                 });
                 ui.end_row();
 
+                self.render_saved_credential_row(ui);
+
+                let uses_saved_cred = self.credential_id.is_some();
                 ui.label("Username:");
-                ui.add_sized(
-                    Vec2::new(350.0, 24.0),
+                ui.add_enabled(
+                    !uses_saved_cred,
                     egui::TextEdit::singleline(&mut self.username)
-                        .hint_text("Optional account name (never stores passwords)"),
+                        .desired_width(350.0)
+                        .hint_text(if uses_saved_cred {
+                            "Managed by selected Saved Credential"
+                        } else {
+                            "Optional account name (never stores passwords)"
+                        }),
                 );
                 ui.end_row();
 
                 ui.label("Domain:");
-                ui.add_sized(
-                    Vec2::new(350.0, 24.0),
+                ui.add_enabled(
+                    !uses_saved_cred,
                     egui::TextEdit::singleline(&mut self.domain)
-                        .hint_text("Optional Windows domain / workgroup"),
+                        .desired_width(350.0)
+                        .hint_text(if uses_saved_cred {
+                            "Managed by selected Saved Credential"
+                        } else {
+                            "Optional Windows domain / workgroup"
+                        }),
                 );
                 ui.end_row();
 
@@ -400,13 +484,18 @@ impl HostEditorDialogState {
             .show(ui, |ui| {
                 ui.label("Auth Mode:");
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.auth, AuthMode::SspiSso, "OS SSO / SSPI");
+                    ui.selectable_value(&mut self.auth, AuthMode::SspiSso, "SSPI + Saved")
+                        .on_hover_text(
+                            "Uses native Windows SSPI (Kerberos/NTLM) with saved credentials, or passwordless current-user SSO for Hyper-V VMConnect",
+                        );
                     ui.selectable_value(
                         &mut self.auth,
                         AuthMode::OsCredentialStore,
                         "OS Cred Store",
-                    );
-                    ui.selectable_value(&mut self.auth, AuthMode::Prompt, "Always Prompt");
+                    )
+                    .on_hover_text("Automatically sign in using OS Credential Manager");
+                    ui.selectable_value(&mut self.auth, AuthMode::Prompt, "Always Prompt")
+                        .on_hover_text("Prompt interactively for credentials on every connection");
                 });
                 ui.end_row();
 
@@ -692,13 +781,23 @@ mod tests {
 
     #[test]
     fn validates_and_builds_standard_and_vmconnect_entries() {
-        let mut dlg = HostEditorDialogState::new_add(None, vec!["Lab".to_owned()]);
+        let mut dlg = HostEditorDialogState::new_add(
+            None,
+            vec!["Lab".to_owned()],
+            vec![CredentialEntry {
+                id: "lab-admin".to_owned(),
+                name: "Lab Admin".to_owned(),
+                username: "admin".to_owned(),
+                domain: Some("LAB".to_owned()),
+            }],
+        );
         assert!(dlg.build_host_entry().is_err());
 
         dlg.address = "win-01.example.invalid:3391".to_owned();
         dlg.folder = " /Lab \\ Win11 / ".to_owned();
         dlg.tags_text = "prod, #win11, PROD".to_owned();
         dlg.gateway = "gw.example.invalid".to_owned();
+        dlg.credential_id = Some("lab-admin".to_owned());
         dlg.auth = AuthMode::OsCredentialStore;
         dlg.scale_mode = ScaleMode::SmartScale;
         dlg.push_shared_folder(PathBuf::from("C:\\Share"));
@@ -710,6 +809,7 @@ mod tests {
         assert_eq!(entry.port, 3391);
         assert_eq!(entry.folder, "Lab/Win11");
         assert_eq!(entry.tags, vec!["prod", "win11"]);
+        assert_eq!(entry.credential_id.as_deref(), Some("lab-admin"));
         assert_eq!(entry.gateway.as_deref(), Some("gw.example.invalid"));
         assert_eq!(entry.auth, AuthMode::OsCredentialStore);
         assert_eq!(entry.scale_mode, ScaleMode::SmartScale);

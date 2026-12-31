@@ -97,6 +97,7 @@ pub fn parse_rdp_bytes(
         port,
         username: trimmed_opt(&keys, "username"),
         domain: trimmed_opt(&keys, "domain"),
+        credential_id: None,
         gateway: trimmed_opt(&keys, "gatewayhostname"),
         auth: AuthMode::SspiSso,
         scale_mode,

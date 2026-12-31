@@ -11,10 +11,11 @@ pub mod switcher;
 pub mod tabs;
 pub mod trust;
 pub mod update;
+pub mod window_state;
 
 pub use hosts::{
-    AuthMode, FolderNode, HostEntry, HostLibrary, HostLibraryError, ScaleMode, TransportKind,
-    normalize_folder_path, normalize_tags,
+    AuthMode, CredentialEntry, FolderNode, HostEntry, HostLibrary, HostLibraryError, ScaleMode,
+    TransportKind, normalize_folder_path, normalize_tags,
 };
 pub use rdp_import::{
     ImportedRdp, RdpDirSnapshot, RdpImportError, RdpScanReport, parse_rdp_bytes,
@@ -33,9 +34,15 @@ pub use trust::{
     normalize_fingerprint,
 };
 pub use update::{
-    DEFAULT_RELEASES_LATEST_URL, DEFAULT_RELEASES_LIST_URL, DEFAULT_RELEASES_PAGE_URL,
+    BuildStamp, DEFAULT_RELEASES_LATEST_URL, DEFAULT_RELEASES_LIST_URL, DEFAULT_RELEASES_PAGE_URL,
     InstallUpdateResult, ParsedHttpUrl, SemVer, UpdateCheckResult, UpdateStatusKind,
-    default_feed_url, is_newer_version, normalize_sha256_hex, normalize_version_str,
+    default_feed_url, format_build_stamp_version, is_newer_version, is_same_build_stamp,
+    normalize_sha256_hex, normalize_version_str, parse_build_stamp_text,
     parse_github_releases_payload, parse_semver, parse_sha256sums_for_asset, sanitize_msi_filename,
     should_include_prereleases, validate_github_download_url, validate_https_url,
+};
+pub use window_state::{
+    DEFAULT_SIDEBAR_WIDTH, MAX_RECENT_QUICK_CONNECTS, MAX_SAVED_SESSION_TABS, MAX_SIDEBAR_WIDTH,
+    MIN_SIDEBAR_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MonitorRect, ResolvedWindowPlacement,
+    SavedSessionTab, WindowPlacement, WindowStateError,
 };

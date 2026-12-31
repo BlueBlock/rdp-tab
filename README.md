@@ -6,7 +6,7 @@
 [![CodeQL](https://github.com/BlueBlock/rdp-tab/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/BlueBlock/rdp-tab/actions/workflows/codeql.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-> **Status:** V1 Release Candidate (`v0.1.0-rc.3`) — Slices 1–5 complete (native DX12/Metal/Vulkan GPU dirty-rect rendering, live multi-tab IronRDP sessions, `hosts.toml` sidebar & read-only `.rdp` watcher, `Ctrl+K` Quick Switcher, live GPU Tab Wall, borderless fullscreen mini-bar, active-tab audio & clipboard arbitration, dynamic opt-in `rdpdr` folder sharing, native Windows Hyper-V WMI discovery & `vmconnect`, on-demand SHA-256 verified updates, and cross-platform CI/release packaging). See [docs/v1-spec.md](docs/v1-spec.md) for the full design.
+> **Status:** V1 Release Candidate (`v0.1.0-rc.4`) — Slices 1–5 complete (native DX12/Metal/Vulkan GPU dirty-rect rendering, live multi-tab IronRDP sessions, Obsidian Dark UI, compact collapsible `hosts.toml` tree & reusable OS credentials, read-only `.rdp` watcher, `Ctrl+K` Quick Switcher, aspect-ratio-preserving live GPU Tab Wall, borderless fullscreen mini-bar, Windows `WH_KEYBOARD_LL` keyboard grab, single-instance Named Pipe IPC, categorized Settings with startup session restore, active-tab audio/volume & clipboard arbitration, dynamic opt-in `rdpdr` folder sharing, native Windows Hyper-V WMI discovery & `vmconnect`, two-stage SHA-256 verified updates, and cross-platform CI/release packaging). See [docs/v1-spec.md](docs/v1-spec.md) for the full design.
 
 ## Highlights
 

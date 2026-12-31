@@ -19,8 +19,8 @@
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
-    <Icon Id="RDPTab.exe" SourceFile="$(var.AssetsDir)\rdptab.ico" />
-    <Property Id="ARPPRODUCTICON" Value="RDPTab.exe" />
+    <Icon Id="RDPTab.ico" SourceFile="$(var.AssetsDir)\rdptab.ico" />
+    <Property Id="ARPPRODUCTICON" Value="RDPTab.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/BlueBlock/rdp-tab" />
     <Property Id="ARPHELPLINK" Value="https://github.com/BlueBlock/rdp-tab/issues" />
     <Property Id="ARPCOMMENTS" Value="Native Direct3D 12 tabbed RDP and Hyper-V VMConnect client." />
@@ -83,8 +83,11 @@
           Description="Fast native tabbed RDP client"
           Target="[INSTALLFOLDER]rdptab.exe"
           WorkingDirectory="INSTALLFOLDER"
-          Icon="RDPTab.exe">
+          Icon="RDPTab.ico">
         <ShortcutProperty Key="System.AppUserModel.ID" Value="BlueBlock.RDPTab" />
+        <ShortcutProperty Key="System.AppUserModel.RelaunchIconResource" Value="[INSTALLFOLDER]rdptab.ico,0" />
+        <ShortcutProperty Key="System.AppUserModel.RelaunchDisplayNameResource" Value="RDPTab" />
+        <ShortcutProperty Key="System.AppUserModel.RelaunchCommand" Value="&quot;[INSTALLFOLDER]rdptab.exe&quot;" />
       </Shortcut>
       <RegistryValue
           Root="HKCU"
@@ -106,8 +109,11 @@
           Description="Fast native tabbed RDP client"
           Target="[INSTALLFOLDER]rdptab.exe"
           WorkingDirectory="INSTALLFOLDER"
-          Icon="RDPTab.exe">
+          Icon="RDPTab.ico">
         <ShortcutProperty Key="System.AppUserModel.ID" Value="BlueBlock.RDPTab" />
+        <ShortcutProperty Key="System.AppUserModel.RelaunchIconResource" Value="[INSTALLFOLDER]rdptab.ico,0" />
+        <ShortcutProperty Key="System.AppUserModel.RelaunchDisplayNameResource" Value="RDPTab" />
+        <ShortcutProperty Key="System.AppUserModel.RelaunchCommand" Value="&quot;[INSTALLFOLDER]rdptab.exe&quot;" />
       </Shortcut>
       <RegistryValue
           Root="HKCU"

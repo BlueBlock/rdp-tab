@@ -3,16 +3,21 @@
 //! Entrypoint for the `rdptab` CLI and native GPU tabbed RDP client.
 
 mod app;
+mod certs_dialog;
 mod cli;
+mod cred_dialog;
+mod diagnostics_dialog;
 mod dialogs;
 mod folders_popover;
 mod fullscreen_bar;
 mod host_dialog;
 mod hyperv_ui;
 mod keymap;
+mod settings_dialog;
 mod sidebar;
 mod switcher_ui;
 mod tab_wall;
+mod ui_theme;
 mod update_dialog;
 mod watcher;
 
@@ -26,9 +31,9 @@ use rdptab_core::{
 };
 use rdptab_gpu::{GpuProbeResult, probe_gpu};
 use rdptab_platform::{
-    HyperVVmInfo, PlatformCapabilities, attach_parent_console, check_for_updates,
+    HyperVVmInfo, IpcLaunchMessage, PlatformCapabilities, attach_parent_console, check_for_updates,
     discover_hyperv_vms, hosts_library_path, install_update, normalize_hyperv_host, probe_platform,
-    show_fatal_error_dialog, write_error_log,
+    show_fatal_error_dialog, try_handoff_to_running_instance, write_error_log,
 };
 use serde::Serialize;
 
@@ -52,6 +57,7 @@ struct HostsReport {
     errors: Vec<(String, String)>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     attach_parent_console();
     tracing_subscriber::fmt()
@@ -63,6 +69,7 @@ fn main() -> ExitCode {
         .init();
 
     let cli = Cli::parse();
+    let new_window = cli.new_window;
     match cli.command {
         Some(Commands::Doctor { json }) => run_doctor(json),
         Some(Commands::Hosts { dirs, json }) => run_hosts(&dirs, json),
@@ -81,6 +88,7 @@ fn main() -> ExitCode {
         Some(Commands::Demo { tabs }) => launch_or_exit(GuiLaunchOptions {
             initial_hosts: Vec::new(),
             demo_tabs: tabs.clamp(1, 12),
+            skip_single_instance: true,
         }),
         Some(Commands::Open { files }) => {
             let mut hosts = Vec::new();
@@ -97,9 +105,20 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            if !new_window {
+                let msg = IpcLaunchMessage {
+                    open_rdp_files: Vec::new(),
+                    connect_hosts: hosts.clone(),
+                    focus_only: hosts.is_empty(),
+                };
+                if try_handoff_to_running_instance(&msg) {
+                    return ExitCode::SUCCESS;
+                }
+            }
             launch_or_exit(GuiLaunchOptions {
                 initial_hosts: hosts,
                 demo_tabs: 0,
+                skip_single_instance: new_window,
             })
         }
         Some(Commands::Connect {
@@ -132,12 +151,38 @@ fn main() -> ExitCode {
                     enhanced_mode: true,
                 };
             }
+            if !new_window {
+                let msg = IpcLaunchMessage {
+                    open_rdp_files: Vec::new(),
+                    connect_hosts: vec![host.clone()],
+                    focus_only: false,
+                };
+                if try_handoff_to_running_instance(&msg) {
+                    return ExitCode::SUCCESS;
+                }
+            }
             launch_or_exit(GuiLaunchOptions {
                 initial_hosts: vec![host],
                 demo_tabs: 0,
+                skip_single_instance: new_window,
             })
         }
-        None => launch_or_exit(GuiLaunchOptions::default()),
+        None => {
+            if !new_window {
+                let msg = IpcLaunchMessage {
+                    open_rdp_files: Vec::new(),
+                    connect_hosts: Vec::new(),
+                    focus_only: true,
+                };
+                if try_handoff_to_running_instance(&msg) {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            launch_or_exit(GuiLaunchOptions {
+                skip_single_instance: new_window,
+                ..GuiLaunchOptions::default()
+            })
+        }
     }
 }
 

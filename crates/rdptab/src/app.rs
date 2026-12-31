@@ -10,39 +10,48 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, Margin, Rect, RichText, Sense, Vec2};
+use egui::{Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
 use egui_wgpu::Renderer as EguiWgpuRenderer;
 use egui_wgpu::ScreenDescriptor;
 use egui_winit::State as EguiWinitState;
 use rdptab_core::{
-    AudioPolicy, AuthMode, ChordAction, ClipboardPolicy, HostEntry, HostLibrary, ScaleMode,
-    SwitcherCandidate, SwitcherItemKind, TabClipboardPolicy, TabId, TabModel, TabStatus,
-    TabWorkspace, TransportKind, TrustStore,
+    AudioPolicy, AuthMode, ChordAction, ClipboardPolicy, CredentialEntry, HostEntry, HostLibrary,
+    MAX_SAVED_SESSION_TABS, MonitorRect, SavedSessionTab, ScaleMode, SwitcherCandidate,
+    SwitcherItemKind, TabClipboardPolicy, TabId, TabModel, TabStatus, TabWorkspace, TransportKind,
+    TrustStore, WindowPlacement, parse_rdp_bytes,
 };
 use rdptab_engine::{
     AutoReconnectResponder, ClipboardBridge, ClipboardSyncPolicy, InputOp, PointerBitmap,
-    RemotePointer, SessionConnectConfig, SessionCredentials, SessionEvent, SessionHandle,
+    RemotePointer, Scancode, SessionConnectConfig, SessionCredentials, SessionEvent, SessionHandle,
     SharedFolderEntry, TabClipboard, TabInputState, TlsTrustDecision, arbitrate_tab_clipboards,
     spawn_demo_session, spawn_live_session, to_native_sync_policy,
 };
 use rdptab_gpu::{DesktopBlitCallback, DesktopGpuResources, preferred_backends};
 use rdptab_platform::{
-    CredentialError, CredentialStore, SecretCredential, SystemTheme, apply_native_window_chrome,
-    default_username_hint, detect_system_theme, hosts_library_path, keyboard_layout,
-    known_certs_path, local_computer_name, native_credential_store,
+    CredentialError, CredentialStore, KeyboardGrabHook, SecretCredential, SingleInstanceServer,
+    SystemTheme, apply_native_window_chrome, apply_native_window_icon,
+    apply_native_window_shell_properties, bring_window_to_foreground, config_dir,
+    default_username_hint, hosts_library_path, keyboard_layout, known_certs_path,
+    local_computer_name, named_credential_key, native_credential_store, native_window_placement,
+    set_app_user_model_id, window_state_path,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
+#[cfg(windows)]
+use winit::platform::windows::{IconExtWindows as _, WindowAttributesExtWindows as _};
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::{
     Cursor, CursorIcon, CustomCursor, Fullscreen, Icon, Window, WindowAttributes, WindowId,
 };
 
+use crate::certs_dialog::{CertsDialogActions, CertsDialogState};
+use crate::cred_dialog::{CredEditorDialogState, CredEditorOutcome};
+use crate::diagnostics_dialog::{DiagnosticsDialogState, DiagnosticsSnapshot, TabDiagnosticRow};
 use crate::dialogs::{AuthDialogOutcome, AuthDialogState, TlsDialogState};
 use crate::folders_popover::{FoldersPopoverActions, FoldersPopoverState, render_folders_popover};
 use crate::fullscreen_bar::{
@@ -51,13 +60,19 @@ use crate::fullscreen_bar::{
 use crate::host_dialog::{HostEditorDialogState, HostEditorOutcome};
 use crate::hyperv_ui::HyperVDiscoveryState;
 use crate::keymap::{
-    LocalModifierTracker, compute_viewport_draw_rect, keyboard_ops, map_local_chord_key,
-    modifier_ops, mouse_button_op, wheel_ops, window_pos_to_remote,
+    LocalModifierTracker, compute_viewport_draw_rect, compute_visible_blit_and_uv,
+    is_pixel_exact_match, keyboard_ops, map_local_chord_key, modifier_ops_with_hook,
+    mouse_button_op, wheel_ops, window_pos_to_remote_clipped,
 };
+use crate::settings_dialog::{SettingsContext, SettingsDialogActions, SettingsDialogState};
 use crate::sidebar::{SidebarActions, SidebarState, render_sidebar};
 use crate::switcher_ui::{QuickSwitcherAction, QuickSwitcherState};
 use crate::tab_wall::{TabWallActions, TabWallState, TabWallTileMeta, render_tab_wall};
-use crate::update_dialog::{UpdateDialogOutcome, UpdateDialogState};
+use crate::ui_theme::{
+    UiPalette, apply_rdptab_theme, badge_frame, install_native_fonts, load_brand_icon_texture,
+    primary_button, tab_close_button,
+};
+use crate::update_dialog::{UpdateDialogOutcome, UpdateDialogState, UpdateTopBarBadge};
 use crate::watcher::{RdpFolderWatcher, RdpWatchSnapshot};
 
 /// Startup options passed from the CLI to the GUI shell.
@@ -67,6 +82,8 @@ pub struct GuiLaunchOptions {
     pub initial_hosts: Vec<HostEntry>,
     /// Open synthetic offline GPU dirty-rect demo tabs on startup.
     pub demo_tabs: usize,
+    /// Skip starting the single-instance IPC listener (used by `--new-window` and `demo`).
+    pub skip_single_instance: bool,
 }
 
 /// Lightweight user event waking the `winit` event loop whenever a background
@@ -108,7 +125,12 @@ struct DrainOutcome {
 
 /// Runs the native GPU `RDPTab` GUI event loop.
 pub fn run_gui(options: GuiLaunchOptions) -> Result<(), String> {
+    // Must run before creating any window so Windows 11 taskbar grouping/pinning and icons
+    // match the Start Menu & Desktop shortcuts' `System.AppUserModel.ID`.
+    set_app_user_model_id("BlueBlock.RDPTab");
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .thread_name("rdptab-io")
         .build()
@@ -212,6 +234,7 @@ fn init_gpu_surface(
 ) -> Result<GpuState, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
+        flags: wgpu::InstanceFlags::empty(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let surface = instance
@@ -221,7 +244,9 @@ fn init_gpu_surface(
     let power_preference = if force_fallback {
         wgpu::PowerPreference::LowPower
     } else {
-        wgpu::PowerPreference::HighPerformance
+        // `None` selects the OS's already-active primary desktop display GPU directly
+        // without dual-GPU probing delay on hybrid/multi-GPU machines.
+        wgpu::PowerPreference::None
     };
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference,
@@ -380,6 +405,7 @@ impl Default for TabRuntime {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct RdpTabApp {
     runtime: tokio::runtime::Runtime,
     wake_coalescer: Arc<WakeCoalescer>,
@@ -388,6 +414,7 @@ struct RdpTabApp {
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     egui_ctx: egui::Context,
+    brand_icon: TextureHandle,
     egui_winit: Option<EguiWinitState>,
     system_theme: SystemTheme,
     workspace: TabWorkspace,
@@ -410,8 +437,15 @@ struct RdpTabApp {
     tls_dialog: Option<TlsDialogState>,
     tls_queue: VecDeque<TlsDialogState>,
     host_dialog: Option<HostEditorDialogState>,
+    cred_dialog: Option<CredEditorDialogState>,
     quick_switcher: Option<QuickSwitcherState>,
-    update_dialog: Option<UpdateDialogState>,
+    update_dialog: UpdateDialogState,
+    settings_dialog: SettingsDialogState,
+    certs_dialog: CertsDialogState,
+    diagnostics_dialog: DiagnosticsDialogState,
+    confirm_close_open: bool,
+    auto_grabbed_for_fullscreen: bool,
+    startup_restore_done: bool,
     folders_popover: FoldersPopoverState,
     hyperv_state: HyperVDiscoveryState,
     tab_wall_state: TabWallState,
@@ -419,21 +453,62 @@ struct RdpTabApp {
     active_draw_rect: Option<Rect>,
     active_avail_rect: Option<Rect>,
     pointer_state: PointerFocusState,
+    window_focused: bool,
+    hook_win_down: u8,
+    keyboard_hook: KeyboardGrabHook,
+    single_instance: Option<SingleInstanceServer>,
     unflushed_frame_uploads: u32,
     demo_counter: u32,
     fatal_startup_error: Option<String>,
+    window_state_path: Option<PathBuf>,
+    saved_window_placement: Option<WindowPlacement>,
+    window_placement: WindowPlacement,
 }
 
 impl RdpTabApp {
+    fn open_add_host_modal(&mut self, prefill: Option<&HostEntry>) {
+        self.release_active_tab_inputs();
+        self.restore_local_cursor();
+        self.pointer_state.desktop_focused = false;
+        let folders = self.library.all_folders();
+        let creds = self.library.credentials.clone();
+        self.host_dialog = Some(HostEditorDialogState::new_add(prefill, folders, creds));
+    }
+
+    fn open_add_credential_modal(&mut self) {
+        self.release_active_tab_inputs();
+        self.restore_local_cursor();
+        self.pointer_state.desktop_focused = false;
+        self.cred_dialog = Some(CredEditorDialogState::new_add(
+            Self::os_store_supported(),
+            self.cred_store.backend_name().to_owned(),
+        ));
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn new(
         runtime: tokio::runtime::Runtime,
         proxy: EventLoopProxy<UiWake>,
         options: GuiLaunchOptions,
     ) -> Self {
         let (event_tx, event_rx) = mpsc::channel(512);
-        let system_theme = detect_system_theme();
+        let window_state_file = window_state_path();
+        let saved_window_placement = load_saved_window_placement(window_state_file.as_deref());
+        let initial_sidebar_open = saved_window_placement
+            .as_ref()
+            .is_none_or(|p| p.sidebar_open);
+        let initial_placement = saved_window_placement.clone().unwrap_or_default();
+        // Dark Mode is always the default unless the user explicitly toggled to Light Mode.
+        let system_theme = if initial_placement.dark_mode {
+            SystemTheme::Dark
+        } else {
+            SystemTheme::Light
+        };
+
         let egui_ctx = egui::Context::default();
-        apply_egui_theme(&egui_ctx, system_theme);
+        install_native_fonts(&egui_ctx);
+        apply_rdptab_theme(&egui_ctx, system_theme);
+        let brand_icon = load_brand_icon_texture(&egui_ctx);
 
         let library_path = hosts_library_path();
         let mut sidebar_state = SidebarState::default();
@@ -475,6 +550,19 @@ impl RdpTabApp {
             library.rdp_watch_dirs.clone(),
             Arc::clone(&wake_cb),
         );
+        let update_dialog = UpdateDialogState::new(
+            env!("CARGO_PKG_VERSION"),
+            initial_placement.update_include_prereleases,
+            initial_placement.auto_check_updates,
+            initial_placement.custom_update_dir.clone(),
+            Arc::clone(&wake_cb),
+        );
+        let keyboard_hook = KeyboardGrabHook::new(Arc::clone(&wake_cb));
+        let single_instance = (!options.skip_single_instance)
+            .then(|| SingleInstanceServer::start(Arc::clone(&wake_cb)));
+        let mut workspace = TabWorkspace::new();
+        workspace.audio_policy = initial_placement.default_audio_policy;
+        workspace.clipboard_policy = initial_placement.default_clipboard_policy;
 
         Self {
             runtime,
@@ -485,9 +573,10 @@ impl RdpTabApp {
             gpu: None,
             fatal_startup_error: None,
             egui_ctx,
+            brand_icon,
             egui_winit: None,
             system_theme,
-            workspace: TabWorkspace::new(),
+            workspace,
             library,
             library_path,
             library_corrupt_backup_pending,
@@ -496,7 +585,7 @@ impl RdpTabApp {
             cred_store: native_credential_store(),
             trust_store: Arc::new(Mutex::new(trust_store)),
             trust_store_path,
-            sidebar_open: true,
+            sidebar_open: initial_sidebar_open,
             sidebar_state,
             modifiers: ModifiersState::empty(),
             physical_mods: LocalModifierTracker::default(),
@@ -507,8 +596,15 @@ impl RdpTabApp {
             tls_dialog: None,
             tls_queue: VecDeque::new(),
             host_dialog: None,
+            cred_dialog: None,
             quick_switcher: None,
-            update_dialog: None,
+            update_dialog,
+            settings_dialog: SettingsDialogState::default(),
+            certs_dialog: CertsDialogState::default(),
+            diagnostics_dialog: DiagnosticsDialogState::default(),
+            confirm_close_open: false,
+            auto_grabbed_for_fullscreen: false,
+            startup_restore_done: false,
             folders_popover: FoldersPopoverState::default(),
             hyperv_state: HyperVDiscoveryState::default(),
             tab_wall_state: TabWallState::default(),
@@ -516,18 +612,390 @@ impl RdpTabApp {
             active_draw_rect: None,
             active_avail_rect: None,
             pointer_state: PointerFocusState::default(),
+            window_focused: true,
+            hook_win_down: 0,
+            keyboard_hook,
+            single_instance,
             unflushed_frame_uploads: 0,
             demo_counter: 1,
+            window_state_path: window_state_file,
+            saved_window_placement,
+            window_placement: initial_placement,
         }
+    }
+
+    fn record_window_placement(&mut self) {
+        let Some(win) = &self.window else {
+            return;
+        };
+        let native_info = self.owner_hwnd().and_then(native_window_placement);
+        let is_minimized =
+            native_info.map_or_else(|| win.is_minimized().unwrap_or(false), |(_, _, _, min)| min);
+        if is_minimized {
+            return;
+        }
+        let maximized = native_info.map_or_else(|| win.is_maximized(), |(_, _, max, _)| max);
+        self.window_placement.maximized = maximized;
+        self.window_placement.sidebar_open = self.sidebar_open;
+        self.window_placement.dark_mode = self.system_theme == SystemTheme::Dark;
+        self.window_placement.update_include_prereleases =
+            Some(self.update_dialog.include_prereleases);
+        self.window_placement.auto_check_updates = self.update_dialog.auto_check_updates;
+        self.window_placement.custom_update_dir = self.update_dialog.persisted_custom_update_dir();
+        self.window_placement.default_audio_policy = self.workspace.audio_policy;
+        self.window_placement.default_clipboard_policy = self.workspace.clipboard_policy;
+        if !maximized && !self.workspace.fullscreen {
+            let sz = win.inner_size();
+            if sz.width >= 320 && sz.height >= 240 {
+                self.window_placement.width = sz.width;
+                self.window_placement.height = sz.height;
+            }
+            if let Ok(pos) = win.outer_position()
+                && pos.x > -30_000
+                && pos.y > -30_000
+            {
+                self.window_placement.x = Some(pos.x);
+                self.window_placement.y = Some(pos.y);
+            }
+        } else if let Some((nx, ny, _, _)) = native_info
+            && self.window_placement.x.is_none()
+            && nx > -30_000
+            && ny > -30_000
+        {
+            self.window_placement.x = Some(nx);
+            self.window_placement.y = Some(ny);
+        }
+        self.snapshot_open_sessions_for_save();
+    }
+
+    fn persist_window_placement(&mut self) {
+        self.record_window_placement();
+        let Some(path) = self.window_state_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = self.window_placement.save_to_file_atomic(path) {
+            warn!(%err, path = %path.display(), "Failed to persist window_state.toml");
+        }
+    }
+
+    fn snapshot_open_sessions_for_save(&mut self) {
+        // Never overwrite the user's real saved session list before startup restore finishes
+        // or when running synthetic offline demos.
+        if !self.startup_restore_done || self.options.demo_tabs > 0 {
+            return;
+        }
+        let active_id = self.workspace.active_tab_id();
+        let mut saved_tabs = Vec::new();
+        let mut active_idx = None;
+        for tab in self.workspace.tabs() {
+            let is_demo = self
+                .tab_runtimes
+                .get(&tab.id)
+                .and_then(|rt| rt.handle.as_ref())
+                .is_some_and(|h| !h.is_live());
+            if is_demo {
+                continue;
+            }
+            if saved_tabs.len() >= MAX_SAVED_SESSION_TABS {
+                break;
+            }
+            if active_id == Some(tab.id) {
+                active_idx = Some(saved_tabs.len());
+            }
+            let in_library =
+                !tab.host.id.is_empty() && self.library.host_by_id(&tab.host.id).is_some();
+            saved_tabs.push(SavedSessionTab {
+                host_id: in_library.then(|| tab.host.id.clone()),
+                host: (!in_library).then(|| tab.host.clone()),
+                scale_mode: tab.scale_mode,
+                muted: tab.muted,
+                audio_keep_playing: tab.audio_keep_playing,
+                clipboard_enabled: tab.clipboard_enabled,
+                clipboard_direction: tab.clipboard_direction,
+            });
+        }
+        self.window_placement.last_open_tabs = saved_tabs;
+        self.window_placement.last_active_tab_index = active_idx;
+    }
+
+    fn restore_previous_sessions(&mut self) {
+        if self.options.demo_tabs > 0
+            || !self.window_placement.restore_sessions_on_startup
+            || self.window_placement.last_open_tabs.is_empty()
+        {
+            return;
+        }
+        let saved_tabs = self.window_placement.last_open_tabs.clone();
+        let saved_active_idx = self.window_placement.last_active_tab_index;
+        let auto_connect = self.window_placement.restore_auto_connect;
+
+        let mut restored_ids = Vec::new();
+        for saved in saved_tabs {
+            let Some(host) = saved.resolve_host(&self.library) else {
+                continue;
+            };
+            let tab_id = self.workspace.open_tab(host.clone());
+            if let Some(tab) = self.workspace.tab_mut(tab_id) {
+                tab.scale_mode = saved.scale_mode;
+                tab.muted = saved.muted;
+                tab.audio_keep_playing = saved.audio_keep_playing;
+                tab.clipboard_enabled = saved.clipboard_enabled;
+                tab.clipboard_direction = saved.clipboard_direction;
+                tab.status = TabStatus::Disconnected {
+                    reason: if auto_connect {
+                        "Restored session — click Reconnect to sign in".to_owned()
+                    } else {
+                        "Restored session — click Reconnect to connect".to_owned()
+                    },
+                };
+            }
+            self.tab_runtimes.insert(tab_id, TabRuntime::default());
+            restored_ids.push(tab_id);
+
+            if auto_connect {
+                // Only auto-connect silently when credentials are already stored (or Hyper-V SSO),
+                // so startup never spams overlapping password prompts.
+                if cfg!(windows)
+                    && matches!(host.transport, TransportKind::HyperVVmConnect { .. })
+                    && host.auth == AuthMode::SspiSso
+                {
+                    self.start_live_session(tab_id, &host, None, false);
+                } else {
+                    let mut ignored_banner = None;
+                    let (_has_saved, auto_creds) = self.resolve_saved_credentials_for_connect(
+                        tab_id,
+                        &host,
+                        false,
+                        &mut ignored_banner,
+                    );
+                    if let Some(creds) = auto_creds {
+                        self.start_live_session(tab_id, &host, Some(creds), true);
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = saved_active_idx
+            && let Some(&id) = restored_ids.get(idx)
+        {
+            self.switch_active_tab(id);
+        } else if let Some(&first_id) = restored_ids.first() {
+            self.switch_active_tab(first_id);
+        }
+        self.sync_channel_arbitration();
     }
 
     fn has_modal_open(&self) -> bool {
         self.auth_dialog.is_some()
             || self.tls_dialog.is_some()
             || self.host_dialog.is_some()
+            || self.cred_dialog.is_some()
             || self.quick_switcher.is_some()
-            || self.update_dialog.is_some()
+            || self.update_dialog.open
+            || self.settings_dialog.open
+            || self.certs_dialog.open
+            || self.diagnostics_dialog.open
+            || self.confirm_close_open
             || self.folders_popover.open_for_tab.is_some()
+    }
+
+    fn persist_trust_store(&self) {
+        let Some(path) = self.trust_store_path.as_deref() else {
+            return;
+        };
+        if let Ok(store) = self.trust_store.lock()
+            && let Err(err) = store.save_to_file_atomic(path)
+        {
+            warn!(%err, path = %path.display(), "Failed to persist known_certs.toml");
+        }
+    }
+
+    fn sync_keyboard_grab_hook(&mut self) {
+        let should_grab = self.workspace.keyboard_grabbed
+            && self.window_focused
+            && self.active_live_tab_id().is_some()
+            && !self.has_modal_open()
+            && !self.workspace.tab_wall_open;
+        let hwnd = should_grab.then(|| self.owner_hwnd()).flatten();
+        if hwnd.is_none() {
+            self.hook_win_down = 0;
+        }
+        self.keyboard_hook.set_active(hwnd);
+    }
+
+    fn drain_keyboard_hook(&mut self) -> usize {
+        let mut count = 0usize;
+        while let Some(ev) = self.keyboard_hook.try_recv() {
+            count += 1;
+            if ev.is_win_key {
+                let bit = if ev.scancode == 0x5B { 1u8 } else { 2u8 };
+                if ev.pressed {
+                    self.hook_win_down |= bit;
+                } else {
+                    self.hook_win_down &= !bit;
+                }
+            }
+            if let Some(active_id) = self.active_live_tab_id()
+                && let Some(rt) = self.tab_runtimes.get_mut(&active_id)
+                && let Some(handle) = &rt.handle
+            {
+                let sc = Scancode::from_u8(ev.extended, ev.scancode);
+                let op = if ev.pressed {
+                    InputOp::KeyPressed(sc)
+                } else {
+                    InputOp::KeyReleased(sc)
+                };
+                handle.send_input_ops(&mut rt.input_state, [op]);
+            }
+        }
+        count
+    }
+
+    fn drain_single_instance_ipc(&mut self) -> usize {
+        let mut incoming = Vec::new();
+        if let Some(server) = &self.single_instance {
+            while let Some(msg) = server.try_recv() {
+                incoming.push(msg);
+            }
+        }
+        if incoming.is_empty() {
+            return 0;
+        }
+        if let Some(hwnd) = self.owner_hwnd() {
+            bring_window_to_foreground(hwnd);
+        }
+        let count = incoming.len();
+        for msg in incoming {
+            for path in msg.open_rdp_files {
+                self.open_rdp_file_path(&path);
+            }
+            for host in msg.connect_hosts {
+                self.open_or_focus_host(host);
+            }
+        }
+        count
+    }
+
+    fn open_rdp_file_path(&mut self, path: &std::path::Path) {
+        match std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                parse_rdp_bytes(&bytes, Some(path.to_path_buf())).map_err(|e| e.to_string())
+            }) {
+            Ok(rdp) => {
+                self.open_or_focus_host(rdp.host);
+            }
+            Err(err) => {
+                self.sidebar_state.library_error_banner =
+                    Some(format!("Failed to open {}: {err}", path.display()));
+            }
+        }
+    }
+
+    fn open_or_focus_host(&mut self, host: HostEntry) {
+        if let Some(existing_id) = self.workspace.find_tab_for_host(&host) {
+            self.switch_active_tab(existing_id);
+        } else {
+            self.open_live_tab(host);
+        }
+    }
+
+    fn build_diagnostics_snapshot(&mut self) -> DiagnosticsSnapshot {
+        let platform = self.diagnostics_dialog.platform();
+        let (gpu_backend, gpu_adapter) = self.gpu.as_ref().map_or_else(
+            || ("Initializing".to_owned(), "Unknown".to_owned()),
+            |g| (g.backend_label.clone(), g.adapter_name.clone()),
+        );
+        let gpu_res = self.gpu.as_ref().and_then(|g| {
+            g.egui_renderer
+                .callback_resources
+                .get::<DesktopGpuResources>()
+        });
+        let tabs: Vec<TabDiagnosticRow> = self
+            .workspace
+            .tabs()
+            .iter()
+            .map(|tab| {
+                let rt = self.tab_runtimes.get(&tab.id);
+                let dirty_uploads = gpu_res
+                    .and_then(|res| res.stats(tab.id.0))
+                    .map_or(0, |s| s.dirty_uploads);
+                let (status, resolution) = match &tab.status {
+                    TabStatus::Live {
+                        width,
+                        height,
+                        rtt_ms,
+                    } => {
+                        let st = match rtt_ms {
+                            Some(ms) => format!("Live ({ms} ms)"),
+                            None => "Live".to_owned(),
+                        };
+                        (st, format!("{width}×{height}"))
+                    }
+                    TabStatus::Connecting => ("Connecting".to_owned(), "-".to_owned()),
+                    TabStatus::AwaitingCredentials => ("Sign-in".to_owned(), "-".to_owned()),
+                    TabStatus::AwaitingTlsTrust => ("TLS Trust".to_owned(), "-".to_owned()),
+                    TabStatus::Reconnecting { attempt } => {
+                        (format!("Reconnect #{attempt}"), "-".to_owned())
+                    }
+                    TabStatus::Disconnected { .. } => ("Disconnected".to_owned(), "-".to_owned()),
+                    TabStatus::Failed { .. } => ("Failed".to_owned(), "-".to_owned()),
+                };
+                let mut flags = Vec::new();
+                if rt.is_some_and(|r| r.auth.kerberos) {
+                    flags.push("Kerberos");
+                } else if rt.is_some_and(|r| r.auth.tls) {
+                    flags.push("TLS");
+                }
+                if tab.via_gateway {
+                    flags.push("Gateway");
+                }
+                if matches!(tab.host.transport, TransportKind::HyperVVmConnect { .. }) {
+                    flags.push("VMConnect");
+                }
+                if rt.is_none_or(|r| r.handle.as_ref().is_none_or(|h| !h.is_live())) {
+                    flags.push("Demo");
+                }
+                TabDiagnosticRow {
+                    name: tab.host.name.clone(),
+                    endpoint: tab.host.endpoint(),
+                    status,
+                    resolution,
+                    dirty_uploads,
+                    transport: if flags.is_empty() {
+                        "RDP".to_owned()
+                    } else {
+                        flags.join(" · ")
+                    },
+                }
+            })
+            .collect();
+        let pinned_cert_count = self.trust_store.lock().map_or(0, |store| store.pins.len());
+        DiagnosticsSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            gpu_backend,
+            gpu_adapter,
+            platform,
+            ipc_active: self
+                .single_instance
+                .as_ref()
+                .is_some_and(SingleInstanceServer::is_active),
+            kbd_hook_supported: KeyboardGrabHook::is_supported(),
+            kbd_hook_active: self.keyboard_hook.is_active(),
+            hosts_path: self.library_path.as_ref().map(|p| p.display().to_string()),
+            certs_path: self
+                .trust_store_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            state_path: self
+                .window_state_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            pinned_cert_count,
+            saved_host_count: self.library.hosts.len(),
+            saved_cred_count: self.library.credentials.len(),
+            tabs,
+        }
     }
 
     fn owner_hwnd(&self) -> Option<isize> {
@@ -577,9 +1045,18 @@ impl RdpTabApp {
         }
         if target {
             self.fullscreen_bar.on_enter_fullscreen(Instant::now());
+            if self.window_placement.auto_grab_in_fullscreen && !self.workspace.keyboard_grabbed {
+                self.workspace.keyboard_grabbed = true;
+                self.auto_grabbed_for_fullscreen = true;
+            }
         } else {
             self.fullscreen_bar.on_exit_fullscreen();
+            if self.auto_grabbed_for_fullscreen {
+                self.workspace.keyboard_grabbed = false;
+                self.auto_grabbed_for_fullscreen = false;
+            }
         }
+        self.sync_keyboard_grab_hook();
         if let Some(active_id) = self.workspace.active_tab_id()
             && let Some(rt) = self.tab_runtimes.get_mut(&active_id)
         {
@@ -937,12 +1414,102 @@ impl RdpTabApp {
         self.sync_channel_arbitration();
     }
 
-    fn open_live_tab(&mut self, host: HostEntry) {
+    fn open_live_tab(&mut self, mut host: HostEntry) {
+        if host.id.trim().is_empty() && host.scale_mode == ScaleMode::FitResize {
+            host.scale_mode = self.window_placement.default_scale_mode;
+        }
         self.release_active_tab_inputs();
         let tab_id = self.workspace.open_tab(host.clone());
         self.tab_runtimes.insert(tab_id, TabRuntime::default());
         self.sync_channel_arbitration();
+        self.persist_window_placement();
         self.initiate_live_connect(tab_id, host, false, None);
+    }
+
+    fn resolve_saved_credentials_for_connect(
+        &mut self,
+        tab_id: TabId,
+        host: &HostEntry,
+        force_prompt: bool,
+        error_banner: &mut Option<String>,
+    ) -> (bool, Option<SessionCredentials>) {
+        // Check a linked reusable credential from the sidebar Credentials library first.
+        if host.auth != AuthMode::Prompt
+            && let Some(cred_id) = host.credential_id.as_deref()
+            && let Some(cred_entry) = self.library.credential_by_id(cred_id).cloned()
+        {
+            let store_key = named_credential_key(cred_id);
+            match self.cred_store.get(&store_key) {
+                Ok(secret) if !secret.password.is_empty() => {
+                    if let Some(rt) = self.tab_runtimes.get_mut(&tab_id) {
+                        rt.auth.saved_cred = SavedCredStatus::Available;
+                    }
+                    let auto_creds = (!force_prompt).then(|| SessionCredentials {
+                        username: cred_entry.username,
+                        domain: cred_entry.domain,
+                        password: secret.password.clone(),
+                        gateway_username: None,
+                        gateway_password: None,
+                    });
+                    return (true, auto_creds);
+                }
+                Ok(_) | Err(CredentialError::NotFound | CredentialError::UnsupportedPlatform) => {
+                    if error_banner.is_none() {
+                        *error_banner = Some(format!(
+                            "Password for saved credential '{}' is not stored in {} on this machine yet.",
+                            cred_entry.name,
+                            self.cred_store.backend_name()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    warn!(%err, cred_id, "Named credential lookup failed");
+                }
+            }
+        }
+
+        let endpoint = host.endpoint();
+        let stored_cred = if host.auth == AuthMode::Prompt {
+            None
+        } else {
+            match self.cred_store.get(&endpoint) {
+                Ok(c) => Some(c),
+                Err(CredentialError::NotFound | CredentialError::UnsupportedPlatform) => None,
+                Err(err) => {
+                    warn!(%err, endpoint = %endpoint, "OS credential store lookup failed");
+                    None
+                }
+            }
+        };
+
+        let has_saved = stored_cred.is_some();
+        if let Some(rt) = self.tab_runtimes.get_mut(&tab_id) {
+            rt.auth.saved_cred = if has_saved {
+                SavedCredStatus::Available
+            } else {
+                SavedCredStatus::None
+            };
+        }
+        let auto_creds = if !force_prompt
+            && let Some(saved) = stored_cred
+            && host
+                .username
+                .as_deref()
+                .is_none_or(|u| u.eq_ignore_ascii_case(&saved.username))
+            && !saved.username.is_empty()
+            && !saved.password.is_empty()
+        {
+            Some(SessionCredentials {
+                username: saved.username.clone(),
+                domain: host.domain.clone(),
+                password: saved.password.clone(),
+                gateway_username: None,
+                gateway_password: None,
+            })
+        } else {
+            None
+        };
+        (has_saved, auto_creds)
     }
 
     fn initiate_live_connect(
@@ -950,7 +1517,7 @@ impl RdpTabApp {
         tab_id: TabId,
         host: HostEntry,
         force_prompt: bool,
-        error_banner: Option<String>,
+        mut error_banner: Option<String>,
     ) {
         // Cancel any previous session and tear down its main-thread clipboard bridge before reconnecting.
         if let Some(rt) = self.tab_runtimes.get_mut(&tab_id) {
@@ -976,44 +1543,15 @@ impl RdpTabApp {
             return;
         }
 
-        let endpoint = host.endpoint();
-        let stored_cred = if host.auth == AuthMode::Prompt {
-            None
-        } else {
-            match self.cred_store.get(&endpoint) {
-                Ok(c) => Some(c),
-                Err(CredentialError::NotFound | CredentialError::UnsupportedPlatform) => None,
-                Err(err) => {
-                    warn!(%err, endpoint = %endpoint, "OS credential store lookup failed");
-                    None
-                }
-            }
-        };
-
-        let has_saved = stored_cred.is_some();
-        if let Some(rt) = self.tab_runtimes.get_mut(&tab_id) {
-            rt.auth.saved_cred = if has_saved {
-                SavedCredStatus::Available
-            } else {
-                SavedCredStatus::None
-            };
-        }
-        if !force_prompt && let Some(saved) = stored_cred {
-            let username_matches = host
-                .username
-                .as_deref()
-                .is_none_or(|u| u.eq_ignore_ascii_case(&saved.username));
-            if username_matches && !saved.username.is_empty() && !saved.password.is_empty() {
-                let creds = SessionCredentials {
-                    username: saved.username.clone(),
-                    domain: host.domain.clone(),
-                    password: saved.password.clone(),
-                    gateway_username: None,
-                    gateway_password: None,
-                };
-                self.start_live_session(tab_id, &host, Some(creds), true);
-                return;
-            }
+        let (has_saved, auto_creds) = self.resolve_saved_credentials_for_connect(
+            tab_id,
+            &host,
+            force_prompt,
+            &mut error_banner,
+        );
+        if let Some(creds) = auto_creds {
+            self.start_live_session(tab_id, &host, Some(creds), true);
+            return;
         }
 
         // Prompt interactively in zeroized memory.
@@ -1021,6 +1559,7 @@ impl RdpTabApp {
             tab.status = TabStatus::AwaitingCredentials;
         }
         self.pointer_state.desktop_focused = false;
+        let can_link_to_host = self.library.host_by_id(&host.id).is_some();
         self.auth_dialog = Some(AuthDialogState::new(
             tab_id,
             host,
@@ -1028,6 +1567,8 @@ impl RdpTabApp {
             Self::os_store_supported(),
             self.cred_store.backend_name().to_owned(),
             has_saved,
+            self.library.credentials.clone(),
+            can_link_to_host,
             error_banner,
         ));
     }
@@ -1077,7 +1618,7 @@ impl RdpTabApp {
             scale_factor: scale_pct,
             keyboard_layout: keyboard_layout(),
             client_name: local_computer_name(),
-            auto_reconnect_attempts: 3,
+            auto_reconnect_attempts: self.window_placement.auto_reconnect_attempts.min(10),
             trust_store: Arc::clone(&self.trust_store),
             trust_store_path: self.trust_store_path.clone(),
             wake_ui: Some(Arc::clone(&self.wake_cb)),
@@ -1164,15 +1705,23 @@ impl RdpTabApp {
         }
         self.restore_local_cursor();
         self.sync_channel_arbitration();
+        self.persist_window_placement();
     }
 
     fn shutdown_all_sessions(&mut self) {
+        self.keyboard_hook.set_active(None);
+        self.single_instance = None;
         self.rdp_watcher.shutdown();
         self.tls_dialog = None;
         self.tls_queue.clear();
         self.auth_dialog = None;
         self.host_dialog = None;
+        self.cred_dialog = None;
         self.quick_switcher = None;
+        self.settings_dialog.open = false;
+        self.certs_dialog.open = false;
+        self.diagnostics_dialog.open = false;
+        self.confirm_close_open = false;
         self.folders_popover.close();
         for (_, mut rt) in self.tab_runtimes.drain() {
             rt.pending_reconnect = None;
@@ -1195,6 +1744,8 @@ impl RdpTabApp {
     fn drain_session_events(&mut self) -> DrainOutcome {
         self.wake_coalescer.begin_drain();
         let mut processed = 0usize;
+        processed += self.drain_keyboard_hook();
+        processed += self.drain_single_instance_ipc();
         if let Some(snapshot) = self.rdp_watcher.poll_latest() {
             self.rdp_snapshot = snapshot;
             processed += 1;
@@ -1488,6 +2039,7 @@ impl RdpTabApp {
         match action {
             ChordAction::ToggleKeyboardGrab => {
                 self.workspace.keyboard_grabbed = !self.workspace.keyboard_grabbed;
+                self.sync_keyboard_grab_hook();
             }
             ChordAction::PreviousTab => {
                 self.cycle_active_tab(-1);
@@ -1510,7 +2062,30 @@ impl RdpTabApp {
             ChordAction::OpenQuickSwitcher => {
                 self.open_quick_switcher();
             }
+            ChordAction::OpenSettings => {
+                self.open_settings_modal();
+            }
         }
+    }
+
+    fn open_settings_modal(&mut self) {
+        self.release_active_tab_inputs();
+        self.restore_local_cursor();
+        self.pointer_state.desktop_focused = false;
+        self.settings_dialog.open(&self.window_placement);
+    }
+
+    fn apply_theme(&mut self, dark_mode: bool) {
+        self.system_theme = if dark_mode {
+            SystemTheme::Dark
+        } else {
+            SystemTheme::Light
+        };
+        apply_rdptab_theme(&self.egui_ctx, self.system_theme);
+        if let Some(hwnd) = self.owner_hwnd() {
+            apply_native_window_chrome(hwnd, self.system_theme);
+        }
+        self.persist_window_placement();
     }
 
     fn restore_local_cursor(&mut self) {
@@ -1613,29 +2188,171 @@ impl RdpTabApp {
         }
     }
 
+    fn link_host_to_credential(&mut self, tab_id: TabId, host: &mut HostEntry, cred_id: &str) {
+        host.credential_id = Some(cred_id.to_owned());
+        if let Some(saved) = self.library.host_by_id(&host.id).cloned() {
+            let mut updated = saved;
+            updated.credential_id = Some(cred_id.to_owned());
+            self.library.upsert_host(updated);
+            self.persist_library();
+        }
+        if let Some(tab) = self.workspace.tab_mut(tab_id) {
+            tab.host.credential_id = Some(cred_id.to_owned());
+        }
+    }
+
+    fn persist_submitted_credentials(
+        &mut self,
+        tab_id: TabId,
+        host: &mut HostEntry,
+        credentials: &SessionCredentials,
+        save_as_reusable_name: Option<String>,
+        link_to_host: bool,
+    ) -> bool {
+        let secret = SecretCredential {
+            username: credentials.username.clone(),
+            password: credentials.password.clone(),
+        };
+        if let Some(reusable_name) = save_as_reusable_name {
+            let hint = if reusable_name.is_empty() {
+                credentials.username.as_str()
+            } else {
+                reusable_name.as_str()
+            };
+            let new_id = self.library.next_unique_credential_id(hint);
+            let key = named_credential_key(&new_id);
+            match self.cred_store.set(&key, &secret) {
+                Ok(()) => {
+                    self.library.upsert_credential(CredentialEntry {
+                        id: new_id.clone(),
+                        name: reusable_name,
+                        username: credentials.username.clone(),
+                        domain: credentials.domain.clone(),
+                    });
+                    if link_to_host {
+                        self.link_host_to_credential(tab_id, host, &new_id);
+                    } else {
+                        self.persist_library();
+                    }
+                    true
+                }
+                Err(err) => {
+                    warn!(%err, cred_id = %new_id, "Failed to persist reusable credential to OS store");
+                    false
+                }
+            }
+        } else if let Some(linked_id) = host.credential_id.clone()
+            && let Some(existing) = self.library.credential_by_id(&linked_id).cloned()
+        {
+            let key = named_credential_key(&linked_id);
+            if let Err(err) = self.cred_store.set(&key, &secret) {
+                warn!(%err, cred_id = %linked_id, "Failed to update linked credential in OS store");
+                false
+            } else {
+                if existing.username != credentials.username
+                    || existing.domain != credentials.domain
+                {
+                    self.library.upsert_credential(CredentialEntry {
+                        id: existing.id,
+                        name: existing.name,
+                        username: credentials.username.clone(),
+                        domain: credentials.domain.clone(),
+                    });
+                    self.persist_library();
+                }
+                true
+            }
+        } else if let Err(err) = self.cred_store.set(&host.endpoint(), &secret) {
+            warn!(%err, endpoint = %host.endpoint(), "Failed to persist credentials to OS store");
+            false
+        } else {
+            true
+        }
+    }
+
+    fn apply_saved_credential_pick(
+        &mut self,
+        tab_id: TabId,
+        mut host: HostEntry,
+        credential_id: &str,
+        link_to_host: bool,
+    ) {
+        if link_to_host {
+            self.link_host_to_credential(tab_id, &mut host, credential_id);
+        }
+        let Some(entry) = self.library.credential_by_id(credential_id).cloned() else {
+            if let Some(dlg) = self.auth_dialog.as_mut() {
+                dlg.error_banner = Some("Selected saved credential no longer exists.".to_owned());
+            }
+            return;
+        };
+        let key = named_credential_key(credential_id);
+        match self.cred_store.get(&key) {
+            Ok(secret) if !secret.password.is_empty() => {
+                self.auth_dialog = None;
+                if let Some(rt) = self.tab_runtimes.get_mut(&tab_id) {
+                    rt.auth.saved_cred = SavedCredStatus::Available;
+                }
+                let creds = SessionCredentials {
+                    username: entry.username,
+                    domain: entry.domain,
+                    password: secret.password.clone(),
+                    gateway_username: None,
+                    gateway_password: None,
+                };
+                self.start_live_session(tab_id, &host, Some(creds), true);
+            }
+            Ok(_) | Err(CredentialError::NotFound | CredentialError::UnsupportedPlatform) => {
+                if let Some(dlg) = self.auth_dialog.as_mut() {
+                    dlg.error_banner = Some(format!(
+                        "No password stored in {} for '{}' — edit it in the sidebar or enter manually.",
+                        self.cred_store.backend_name(),
+                        entry.name
+                    ));
+                }
+            }
+            Err(err) => {
+                warn!(%err, cred_id = %credential_id, "Named credential lookup failed");
+                if let Some(dlg) = self.auth_dialog.as_mut() {
+                    dlg.error_banner = Some(format!(
+                        "Failed to read '{}' from {}: {err}",
+                        entry.name,
+                        self.cred_store.backend_name()
+                    ));
+                }
+            }
+        }
+    }
+
     fn apply_auth_dialog_outcome(&mut self, outcome: AuthDialogOutcome) {
         match outcome {
             AuthDialogOutcome::Submit(submission) => {
                 let crate::dialogs::AuthSubmission {
                     tab_id,
-                    host,
+                    mut host,
                     credentials,
                     remember,
+                    save_as_reusable_name,
+                    link_to_host,
                 } = *submission;
                 self.auth_dialog = None;
-                let mut saved_ok = false;
-                if remember {
-                    let secret = SecretCredential {
-                        username: credentials.username.clone(),
-                        password: credentials.password.clone(),
-                    };
-                    if let Err(err) = self.cred_store.set(&host.endpoint(), &secret) {
-                        warn!(%err, endpoint = %host.endpoint(), "Failed to persist credentials to OS store");
-                    } else {
-                        saved_ok = true;
-                    }
-                }
+                let saved_ok = remember
+                    && self.persist_submitted_credentials(
+                        tab_id,
+                        &mut host,
+                        &credentials,
+                        save_as_reusable_name,
+                        link_to_host,
+                    );
                 self.start_live_session(tab_id, &host, Some(credentials), saved_ok);
+            }
+            AuthDialogOutcome::UseSavedCredential {
+                tab_id,
+                host,
+                credential_id,
+                link_to_host,
+            } => {
+                self.apply_saved_credential_pick(tab_id, *host, &credential_id, link_to_host);
             }
             AuthDialogOutcome::ForgetSaved { endpoint } => {
                 if let Err(err) = self.cred_store.delete(&endpoint) {
@@ -1650,6 +2367,61 @@ impl RdpTabApp {
                         reason: "Sign-in cancelled".to_owned(),
                     };
                 }
+            }
+        }
+    }
+
+    fn apply_cred_dialog_outcome(&mut self, outcome: CredEditorOutcome) {
+        match outcome {
+            CredEditorOutcome::Save {
+                mut entry,
+                new_password,
+            } => {
+                if entry.id.is_empty() {
+                    entry.id = self.library.next_unique_credential_id(&entry.name);
+                }
+                let store_key = named_credential_key(&entry.id);
+                if let Some(password) = new_password {
+                    let secret = SecretCredential {
+                        username: entry.username.clone(),
+                        password,
+                    };
+                    if let Err(err) = self.cred_store.set(&store_key, &secret) {
+                        warn!(%err, cred_id = %entry.id, "Failed to save reusable credential in OS store");
+                        if let Some(dlg) = self.cred_dialog.as_mut() {
+                            dlg.validation_error = Some(format!(
+                                "Failed to save password in {}: {err}",
+                                self.cred_store.backend_name()
+                            ));
+                        }
+                        return;
+                    }
+                } else if let Ok(existing_secret) = self.cred_store.get(&store_key)
+                    && existing_secret.username != entry.username
+                {
+                    // Keep CredMan's stored username in sync with metadata edits.
+                    let updated = SecretCredential {
+                        username: entry.username.clone(),
+                        password: existing_secret.password.clone(),
+                    };
+                    let _ = self.cred_store.set(&store_key, &updated);
+                }
+                self.library.upsert_credential(entry);
+                self.persist_library();
+                self.cred_dialog = None;
+            }
+            CredEditorOutcome::Delete { cred_id } => {
+                let store_key = named_credential_key(&cred_id);
+                if let Err(err) = self.cred_store.delete(&store_key) {
+                    debug!(%err, cred_id, "Unable to delete named credential from OS store");
+                }
+                if self.library.remove_credential(&cred_id).is_some() {
+                    self.persist_library();
+                }
+                self.cred_dialog = None;
+            }
+            CredEditorOutcome::Cancel => {
+                self.cred_dialog = None;
             }
         }
     }
@@ -1674,15 +2446,68 @@ impl RdpTabApp {
         self.quick_switcher = None;
         match action {
             QuickSwitcherAction::ActivateTab(id) => self.switch_active_tab(id),
-            QuickSwitcherAction::ConnectHost(host) => self.open_live_tab(*host),
+            QuickSwitcherAction::ConnectHost(host) => self.open_or_focus_host(*host),
             QuickSwitcherAction::Close => {}
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_sidebar_actions(&mut self, sidebar: SidebarActions) -> bool {
         let mut needs_redraw = false;
+        if let Some(width_px) = sidebar.sidebar_width_px {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rounded = width_px.round().clamp(200.0, 440.0) as u32;
+            if self
+                .window_placement
+                .sidebar_width
+                .is_none_or(|prev| prev.abs_diff(rounded) >= 2)
+            {
+                self.window_placement.sidebar_width = Some(rounded);
+            }
+        }
+        if let Some(target) = sidebar.quick_connect_target {
+            self.window_placement.record_recent_quick_connect(&target);
+            self.persist_window_placement();
+        }
         if let Some(host) = sidebar.connect_host {
+            self.open_or_focus_host(host);
+            needs_redraw = true;
+        }
+        if let Some(host) = sidebar.connect_new_tab_host {
             self.open_live_tab(host);
+            needs_redraw = true;
+        }
+        if let Some(folder) = sidebar.connect_folder {
+            let hosts = self.library.hosts_in_folder(&folder);
+            for host in hosts {
+                self.open_or_focus_host(host);
+            }
+            needs_redraw = true;
+        }
+        if let Some((host_id, target_folder)) = sidebar.move_host_folder
+            && self.library.move_host_to_folder(&host_id, &target_folder)
+        {
+            self.persist_library();
+            needs_redraw = true;
+        }
+        if let Some(host_id) = sidebar.delete_host
+            && self.library.remove_host(&host_id).is_some()
+        {
+            self.persist_library();
+            needs_redraw = true;
+        }
+        if sidebar.open_certs_dialog {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            self.certs_dialog.open();
+            needs_redraw = true;
+        }
+        if sidebar.open_diagnostics_dialog {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            self.diagnostics_dialog.open();
             needs_redraw = true;
         }
         if let Some(req) = sidebar.open_add_host {
@@ -1690,11 +2515,16 @@ impl RdpTabApp {
             self.restore_local_cursor();
             self.pointer_state.desktop_focused = false;
             let folders = self.library.all_folders();
+            let creds = self.library.credentials.clone();
             let prefill = match req {
                 crate::sidebar::AddHostRequest::Blank => None,
                 crate::sidebar::AddHostRequest::Prefilled(entry) => Some(entry),
             };
-            self.host_dialog = Some(HostEditorDialogState::new_add(prefill.as_deref(), folders));
+            self.host_dialog = Some(HostEditorDialogState::new_add(
+                prefill.as_deref(),
+                folders,
+                creds,
+            ));
             needs_redraw = true;
         }
         if let Some(host_id) = sidebar.open_edit_host
@@ -1704,7 +2534,38 @@ impl RdpTabApp {
             self.restore_local_cursor();
             self.pointer_state.desktop_focused = false;
             let folders = self.library.all_folders();
-            self.host_dialog = Some(HostEditorDialogState::new_edit(&entry, folders));
+            let creds = self.library.credentials.clone();
+            self.host_dialog = Some(HostEditorDialogState::new_edit(&entry, folders, creds));
+            needs_redraw = true;
+        }
+        if sidebar.open_add_credential {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            self.cred_dialog = Some(CredEditorDialogState::new_add(
+                Self::os_store_supported(),
+                self.cred_store.backend_name().to_owned(),
+            ));
+            needs_redraw = true;
+        }
+        if let Some(cred_id) = sidebar.open_edit_credential
+            && let Some(entry) = self.library.credential_by_id(&cred_id).cloned()
+        {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            let linked_count = self.library.hosts_using_credential(&cred_id);
+            let has_secret = self
+                .cred_store
+                .get(&named_credential_key(&cred_id))
+                .is_ok_and(|s| !s.password.is_empty());
+            self.cred_dialog = Some(CredEditorDialogState::new_edit(
+                &entry,
+                linked_count,
+                Self::os_store_supported(),
+                self.cred_store.backend_name().to_owned(),
+                has_secret,
+            ));
             needs_redraw = true;
         }
         if let Some(dir) = sidebar.add_watch_dir {
@@ -1905,6 +2766,19 @@ impl RdpTabApp {
         needs_redraw
     }
 
+    fn toggle_theme(&mut self) {
+        self.system_theme = match self.system_theme {
+            SystemTheme::Dark => SystemTheme::Light,
+            SystemTheme::Light => SystemTheme::Dark,
+        };
+        apply_rdptab_theme(&self.egui_ctx, self.system_theme);
+        if let Some(hwnd) = self.owner_hwnd() {
+            apply_native_window_chrome(hwnd, self.system_theme);
+        }
+        self.persist_window_placement();
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn apply_ui_actions(&mut self, actions: UiFrameActions) -> bool {
         let mut needs_redraw = false;
         if let Some(id) = actions.activate_tab {
@@ -1913,6 +2787,61 @@ impl RdpTabApp {
         }
         if let Some(id) = actions.close_tab {
             self.close_tab(id);
+            needs_redraw = true;
+        }
+        if let Some(keep_id) = actions.close_other_tabs {
+            for id in self.workspace.other_tab_ids(keep_id) {
+                self.close_tab(id);
+            }
+            needs_redraw = true;
+        }
+        if let Some(pivot_id) = actions.close_tabs_to_right {
+            for id in self.workspace.tab_ids_to_right(pivot_id) {
+                self.close_tab(id);
+            }
+            needs_redraw = true;
+        }
+        if let Some((from_id, to_id)) = actions.move_tab
+            && self.workspace.move_tab(from_id, to_id)
+        {
+            needs_redraw = true;
+        }
+        if let Some(tab_id) = actions.duplicate_tab
+            && let Some(host) = self.workspace.tab(tab_id).map(|t| t.host.clone())
+        {
+            self.open_live_tab(host);
+            needs_redraw = true;
+        }
+        if let Some(tab_id) = actions.save_tab_to_library
+            && let Some(mut host) = self.workspace.tab(tab_id).map(|t| t.host.clone())
+        {
+            host.id.clear();
+            self.open_add_host_modal(Some(&host));
+            needs_redraw = true;
+        }
+        if let Some(host_id) = actions.edit_saved_host
+            && let Some(entry) = self.library.host_by_id(&host_id).cloned()
+        {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            let folders = self.library.all_folders();
+            let creds = self.library.credentials.clone();
+            self.host_dialog = Some(HostEditorDialogState::new_edit(&entry, folders, creds));
+            needs_redraw = true;
+        }
+        if actions.open_diagnostics_dialog {
+            self.release_active_tab_inputs();
+            self.restore_local_cursor();
+            self.pointer_state.desktop_focused = false;
+            self.diagnostics_dialog.open();
+            needs_redraw = true;
+        }
+        if let Some((tab_id, gain)) = actions.set_tab_audio_gain
+            && let Some(rt) = self.tab_runtimes.get(&tab_id)
+            && let Some(handle) = &rt.handle
+        {
+            handle.set_audio_gain(gain);
             needs_redraw = true;
         }
         if actions.open_demo {
@@ -1932,10 +2861,27 @@ impl RdpTabApp {
             needs_redraw = true;
         }
         if actions.open_update_dialog {
-            self.update_dialog = Some(UpdateDialogState::open_and_check(
-                env!("CARGO_PKG_VERSION"),
-                Arc::clone(&self.wake_cb),
-            ));
+            self.update_dialog.open_modal();
+            needs_redraw = true;
+        }
+        if actions.open_settings_dialog {
+            self.open_settings_modal();
+            needs_redraw = true;
+        }
+        if actions.toggle_theme {
+            self.toggle_theme();
+            needs_redraw = true;
+        }
+        if let Some(host) = actions.connect_host {
+            self.open_or_focus_host(host);
+            needs_redraw = true;
+        }
+        if actions.open_add_host {
+            self.open_add_host_modal(None);
+            needs_redraw = true;
+        }
+        if actions.open_add_credential {
+            self.open_add_credential_modal();
             needs_redraw = true;
         }
         if actions.cycle_audio_policy {
@@ -2039,6 +2985,26 @@ impl RdpTabApp {
         } else {
             None
         };
+        let diag_snapshot = self
+            .diagnostics_dialog
+            .open
+            .then(|| self.build_diagnostics_snapshot());
+        let trust_store_snapshot = self.certs_dialog.open.then(|| {
+            self.trust_store
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        });
+        let pinned_cert_count = self.trust_store.lock().map_or(0, |g| g.pins.len());
+        let trust_store_path_display = self
+            .trust_store_path
+            .as_ref()
+            .map(|p| p.display().to_string());
+        let initial_sidebar_width = self.window_placement.resolved_sidebar_width();
+        let recent_quick_connects = self.window_placement.recent_quick_connects.clone();
+        let viewport_aspect = self.active_avail_rect.and_then(|r| {
+            (r.width() > 32.0 && r.height() > 32.0).then_some(r.width() / r.height())
+        });
 
         let modal_open_before_ui = self.has_modal_open();
         let (Some(window), Some(gpu), Some(egui_winit)) = (
@@ -2057,14 +3023,30 @@ impl RdpTabApp {
         let mut folders_actions = FoldersPopoverActions::default();
         let mut tab_wall_actions = TabWallActions::default();
         let mut fs_bar_actions = FullscreenBarActions::default();
+        let mut certs_actions = CertsDialogActions::default();
+        let mut settings_actions = SettingsDialogActions::default();
+        let config_dir_display = config_dir().map(|p| p.display().to_string());
+        let settings_ctx = SettingsContext {
+            version: env!("CARGO_PKG_VERSION"),
+            include_prereleases: self.update_dialog.include_prereleases,
+            pinned_cert_count,
+            config_dir_display,
+            owner_hwnd,
+        };
+        let mut confirm_quit_now = false;
+        let mut confirm_close_pref_changed = false;
         let mut auth_outcome = None;
         let mut tls_decision = None;
         let mut host_outcome = None;
+        let mut cred_outcome = None;
         let mut discover_hyperv_host = None;
         let mut switcher_action = None;
-        let mut update_outcome = UpdateDialogOutcome::Open;
+        let mut update_outcome = UpdateDialogOutcome::Continue;
         let mut new_draw_rect = None;
         let mut new_avail_rect = None;
+        let palette = UiPalette::for_theme(self.system_theme);
+        self.update_dialog.poll_background(&self.egui_ctx);
+        let update_badge = self.update_dialog.top_bar_badge();
 
         #[allow(clippy::cast_possible_truncation)]
         let ppp = window.scale_factor() as f32;
@@ -2087,6 +3069,9 @@ impl RdpTabApp {
                 is_live_session: rt
                     .and_then(|r| r.handle.as_ref())
                     .is_some_and(SessionHandle::is_live),
+                audio_gain: rt
+                    .and_then(|r| r.handle.as_ref())
+                    .map_or(1.0, SessionHandle::audio_gain),
                 auth: rt.map_or_else(TabAuthMeta::default, |r| r.auth),
                 status_note: rt.and_then(|r| r.status_note.clone()),
                 pending_reconnect: rt.and_then(|r| r.pending_reconnect.as_ref()).map(|p| {
@@ -2119,6 +3104,7 @@ impl RdpTabApp {
                     let rt = self.tab_runtimes.get(&tab.id);
                     TabWallTileMeta {
                         tab: tab.clone(),
+                        remote_size: rt.map_or((1280, 720), |r| r.remote_size),
                         has_gpu_frame: gpu_res.is_some_and(|res| res.stats(tab.id.0).is_some()),
                         is_live_session: rt
                             .and_then(|r| r.handle.as_ref())
@@ -2143,9 +3129,12 @@ impl RdpTabApp {
                     root_ui,
                     &mut self.sidebar_open,
                     &self.workspace,
+                    &self.library,
                     &folder_counts,
                     &backend_label,
                     &adapter_name,
+                    palette,
+                    &update_badge,
                     &mut actions,
                 );
             }
@@ -2161,6 +3150,7 @@ impl RdpTabApp {
                     self.workspace.clipboard_policy,
                     self.folders_popover.open_for_tab == Some(meta.tab.id),
                     &mut self.workspace.keyboard_grabbed,
+                    palette,
                     &mut actions,
                 );
             }
@@ -2169,10 +3159,16 @@ impl RdpTabApp {
                 render_sidebar(
                     root_ui,
                     &self.library,
+                    self.workspace.tabs(),
                     &self.rdp_snapshot,
                     &mut self.hyperv_state,
                     &mut self.sidebar_state,
+                    initial_sidebar_width,
+                    &recent_quick_connects,
+                    pinned_cert_count,
                     owner_hwnd,
+                    palette,
+                    Some(&self.brand_icon),
                     &mut sidebar_actions,
                 );
             }
@@ -2180,13 +3176,17 @@ impl RdpTabApp {
             let (avail, draw) = render_central_area(
                 root_ui,
                 &self.workspace,
+                &self.library,
                 active_meta.as_ref(),
                 &wall_tiles,
                 &mut self.tab_wall_state,
                 !modal_open_before_ui,
+                viewport_aspect,
                 ppp,
                 &backend_label,
                 &adapter_name,
+                palette,
+                &self.brand_icon,
                 &mut actions,
                 &mut tab_wall_actions,
             );
@@ -2237,13 +3237,48 @@ impl RdpTabApp {
                     &mut discover_hyperv_host,
                 );
             }
+            if let Some(cred_dlg) = self.cred_dialog.as_mut() {
+                cred_outcome = cred_dlg.show(root_ui.ctx());
+            }
             if let (Some(switcher), Some(cands)) =
                 (self.quick_switcher.as_mut(), switcher_candidates.as_deref())
             {
                 switcher_action = switcher.show(root_ui.ctx(), cands);
             }
-            if let Some(upd) = self.update_dialog.as_mut() {
-                update_outcome = upd.show(root_ui.ctx());
+            update_outcome =
+                self.update_dialog
+                    .show(root_ui.ctx(), owner_hwnd, palette, Some(&self.brand_icon));
+            if let Some(store_snap) = trust_store_snapshot.as_ref() {
+                certs_actions = self.certs_dialog.show(
+                    root_ui.ctx(),
+                    store_snap,
+                    trust_store_path_display.as_deref(),
+                    palette,
+                );
+            }
+            if let Some(diag) = diag_snapshot.as_ref() {
+                self.diagnostics_dialog.show(root_ui.ctx(), diag, palette);
+            }
+            if self.settings_dialog.open {
+                settings_actions = self.settings_dialog.show(
+                    root_ui.ctx(),
+                    &mut self.window_placement,
+                    &mut self.sidebar_open,
+                    &settings_ctx,
+                    palette,
+                );
+            }
+            if self.confirm_close_open {
+                let active_count = self.workspace.active_session_count();
+                let (quit_clicked, pref_changed) = render_confirm_close_modal(
+                    root_ui.ctx(),
+                    active_count,
+                    &mut self.confirm_close_open,
+                    &mut self.window_placement.confirm_close_live_tabs,
+                    palette,
+                );
+                confirm_quit_now = quit_clicked;
+                confirm_close_pref_changed = pref_changed;
             }
         });
 
@@ -2328,22 +3363,98 @@ impl RdpTabApp {
             self.apply_host_dialog_outcome(outcome);
             redraw = true;
         }
+        if let Some(outcome) = cred_outcome {
+            self.apply_cred_dialog_outcome(outcome);
+            redraw = true;
+        }
         if let Some(sw_action) = switcher_action {
             self.apply_quick_switcher_action(sw_action);
             redraw = true;
         }
+        if self.update_dialog.prefs_dirty {
+            self.update_dialog.prefs_dirty = false;
+            self.persist_window_placement();
+            redraw = true;
+        }
         match update_outcome {
-            UpdateDialogOutcome::Open => {}
-            UpdateDialogOutcome::Closed => {
-                self.update_dialog = None;
-                redraw = true;
-            }
+            UpdateDialogOutcome::Continue => {}
             UpdateDialogOutcome::ExitForInstall => {
-                self.update_dialog = None;
+                self.update_dialog.open = false;
+                self.persist_window_placement();
                 self.shutdown_all_sessions();
                 event_loop.exit();
                 return;
             }
+        }
+
+        if let Some(dark) = settings_actions.theme_changed_to_dark {
+            self.apply_theme(dark);
+            redraw = true;
+        }
+        if let Some(policy) = settings_actions.audio_policy_changed {
+            self.workspace.audio_policy = policy;
+            self.sync_audio_arbitration();
+            redraw = true;
+        }
+        if let Some(policy) = settings_actions.clipboard_policy_changed {
+            self.workspace.clipboard_policy = policy;
+            self.sync_clipboard_arbitration();
+            redraw = true;
+        }
+        if settings_actions.update_prefs_changed {
+            self.update_dialog.sync_prefs(
+                self.window_placement.update_include_prereleases,
+                self.window_placement.auto_check_updates,
+                self.window_placement.custom_update_dir.as_deref(),
+            );
+            redraw = true;
+        }
+        if settings_actions.dirty {
+            self.persist_window_placement();
+            redraw = true;
+        }
+        if settings_actions.open_updates {
+            self.settings_dialog.open = false;
+            self.update_dialog.open_modal();
+            redraw = true;
+        }
+        if settings_actions.open_certs {
+            self.settings_dialog.open = false;
+            self.certs_dialog.open();
+            redraw = true;
+        }
+        if settings_actions.open_diagnostics {
+            self.settings_dialog.open = false;
+            self.diagnostics_dialog.open();
+            redraw = true;
+        }
+        if let Some(endpoint) = certs_actions.revoke_endpoint {
+            if let Ok(mut store) = self.trust_store.lock()
+                && store.unpin(&endpoint)
+            {
+                drop(store);
+                self.persist_trust_store();
+            }
+            redraw = true;
+        }
+        if certs_actions.revoke_all {
+            if let Ok(mut store) = self.trust_store.lock() {
+                store.pins.clear();
+                drop(store);
+                self.persist_trust_store();
+            }
+            redraw = true;
+        }
+        if confirm_close_pref_changed {
+            self.persist_window_placement();
+            redraw = true;
+        }
+        if confirm_quit_now {
+            self.confirm_close_open = false;
+            self.persist_window_placement();
+            self.shutdown_all_sessions();
+            event_loop.exit();
+            return;
         }
 
         redraw |= self.apply_ui_actions(actions);
@@ -2351,6 +3462,7 @@ impl RdpTabApp {
         redraw |= self.apply_folders_popover_actions(folders_actions);
         redraw |= self.apply_tab_wall_actions(tab_wall_actions);
         redraw |= self.apply_fullscreen_bar_actions(fs_bar_actions);
+        self.sync_keyboard_grab_hook();
         if redraw {
             window.request_redraw();
         }
@@ -2402,12 +3514,15 @@ impl RdpTabApp {
             self.pointer_state.cursor_over_desktop = false;
             return;
         };
+        let clip_rect = self.active_avail_rect.unwrap_or(draw_rect);
         let Some(rt) = self.tab_runtimes.get_mut(&active_id) else {
             self.pointer_state.cursor_over_desktop = false;
             return;
         };
 
-        if let Some(remote_pos) = window_pos_to_remote(position, draw_rect, ppp, rt.remote_size) {
+        if let Some(remote_pos) =
+            window_pos_to_remote_clipped(position, clip_rect, draw_rect, ppp, rt.remote_size)
+        {
             self.pointer_state.cursor_over_desktop = true;
             if let Some(handle) = &rt.handle {
                 handle.send_input_ops(&mut rt.input_state, [InputOp::MouseMove(remote_pos)]);
@@ -2508,6 +3623,7 @@ struct ActiveTabViewMeta {
     tab: TabModel,
     remote_size: (u16, u16),
     is_live_session: bool,
+    audio_gain: f32,
     auth: TabAuthMeta,
     status_note: Option<String>,
     pending_reconnect: Option<PendingReconnectView>,
@@ -2520,15 +3636,28 @@ struct ActiveTabViewMeta {
 struct UiFrameActions {
     activate_tab: Option<TabId>,
     close_tab: Option<TabId>,
+    close_other_tabs: Option<TabId>,
+    close_tabs_to_right: Option<TabId>,
+    move_tab: Option<(TabId, TabId)>,
+    duplicate_tab: Option<TabId>,
+    save_tab_to_library: Option<TabId>,
+    edit_saved_host: Option<String>,
+    connect_host: Option<HostEntry>,
+    open_add_host: bool,
+    open_add_credential: bool,
     open_demo: bool,
     toggle_tab_wall: bool,
     toggle_fullscreen: bool,
+    toggle_theme: bool,
     open_quick_switcher: bool,
     open_update_dialog: bool,
+    open_settings_dialog: bool,
+    open_diagnostics_dialog: bool,
     cycle_audio_policy: bool,
     cycle_clipboard_policy: bool,
     toggle_tab_mute: Option<TabId>,
     toggle_tab_keep_audio: Option<TabId>,
+    set_tab_audio_gain: Option<(TabId, f32)>,
     toggle_tab_clipboard: Option<TabId>,
     cycle_tab_clipboard_dir: Option<TabId>,
     toggle_folders_popover: Option<TabId>,
@@ -2539,104 +3668,279 @@ struct UiFrameActions {
     auto_reconnect_decision: Option<(TabId, bool)>,
 }
 
+fn render_tab_strip_left_nav(
+    ui: &mut egui::Ui,
+    sidebar_open: &mut bool,
+    tab_wall_open: bool,
+    palette: UiPalette,
+    actions: &mut UiFrameActions,
+) {
+    let hosts_btn = egui::Button::new(RichText::new("Hosts").strong().color(if *sidebar_open {
+        Color32::WHITE
+    } else {
+        palette.text_secondary
+    }))
+    .fill(if *sidebar_open {
+        palette.accent
+    } else {
+        palette.card_bg
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if *sidebar_open {
+            palette.accent_hover
+        } else {
+            palette.border_subtle
+        },
+    ))
+    .corner_radius(CornerRadius::same(6));
+    if ui
+        .add(hosts_btn)
+        .on_hover_text("Toggle host & credential sidebar")
+        .clicked()
+    {
+        *sidebar_open = !*sidebar_open;
+    }
+
+    let wall_btn = egui::Button::new(RichText::new("Tab Wall").color(if tab_wall_open {
+        Color32::WHITE
+    } else {
+        palette.text_secondary
+    }))
+    .fill(if tab_wall_open {
+        palette.accent
+    } else {
+        palette.card_bg
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if tab_wall_open {
+            palette.accent_hover
+        } else {
+            palette.border_subtle
+        },
+    ))
+    .corner_radius(CornerRadius::same(6));
+    if ui
+        .add(wall_btn)
+        .on_hover_text("Live GPU thumbnail grid (Ctrl+Alt+G)")
+        .clicked()
+    {
+        actions.toggle_tab_wall = true;
+    }
+
+    if ui
+        .small_button(RichText::new("Ctrl+K").monospace().small())
+        .on_hover_text("Fuzzy Quick Switcher (Ctrl+K)")
+        .clicked()
+    {
+        actions.open_quick_switcher = true;
+    }
+    ui.separator();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_tab_strip(
     root_ui: &mut egui::Ui,
     sidebar_open: &mut bool,
     workspace: &TabWorkspace,
+    library: &HostLibrary,
     folder_counts: &HashMap<TabId, usize>,
     backend_label: &str,
     adapter_name: &str,
+    palette: UiPalette,
+    update_badge: &UpdateTopBarBadge,
     actions: &mut UiFrameActions,
 ) {
-    egui::Panel::top("tab_strip")
-        .frame(egui::Frame::side_top_panel(root_ui.style()).inner_margin(Margin::symmetric(8, 6)))
-        .show(root_ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(*sidebar_open, "Hosts")
-                    .on_hover_text("Toggle host sidebar")
-                    .clicked()
-                {
-                    *sidebar_open = !*sidebar_open;
-                }
-                if ui
-                    .selectable_label(workspace.tab_wall_open, "Tab Wall")
-                    .on_hover_text("Live GPU thumbnail grid (Ctrl+Alt+G)")
-                    .clicked()
-                {
-                    actions.toggle_tab_wall = true;
-                }
-                if ui
-                    .small_button("Ctrl+K")
-                    .on_hover_text("Fuzzy Quick Switcher (Ctrl+K)")
-                    .clicked()
-                {
-                    actions.open_quick_switcher = true;
-                }
-                ui.separator();
+    let strip_frame = egui::Frame::new()
+        .fill(palette.chrome_bg)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .inner_margin(Margin::symmetric(10, 7));
 
-                let active_id = workspace.active_tab_id();
-                for tab in workspace.tabs() {
-                    let is_active = !workspace.tab_wall_open && active_id == Some(tab.id);
-                    let shared_count = folder_counts.get(&tab.id).copied().unwrap_or(0);
-                    render_tab_strip_pill(
+    egui::Panel::top("tab_strip")
+        .frame(strip_frame)
+        .show(root_ui, |ui| {
+            let mut right_actions = UiFrameActions::default();
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    render_tab_strip_left_nav(
                         ui,
-                        tab,
-                        is_active,
-                        workspace.audio_policy,
-                        shared_count,
+                        sidebar_open,
+                        workspace.tab_wall_open,
+                        palette,
                         actions,
                     );
-                }
 
-                if ui
-                    .button("+ Demo Tab")
-                    .on_hover_text("Open an offline GPU dirty-rect demo tab")
-                    .clicked()
-                {
-                    actions.open_demo = true;
-                }
+                    let active_id = workspace.active_tab_id();
+                    let total_tabs = workspace.tabs().len();
+                    for (tab_idx, tab) in workspace.tabs().iter().enumerate() {
+                        let is_active = !workspace.tab_wall_open && active_id == Some(tab.id);
+                        let shared_count = folder_counts.get(&tab.id).copied().unwrap_or(0);
+                        let is_saved_host =
+                            !tab.host.id.is_empty() && library.host_by_id(&tab.host.id).is_some();
+                        render_tab_strip_pill(
+                            ui,
+                            tab,
+                            tab_idx,
+                            total_tabs,
+                            is_active,
+                            is_saved_host,
+                            workspace.audio_policy,
+                            shared_count,
+                            palette,
+                            actions,
+                        );
+                    }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(RichText::new("+ Demo").color(palette.text_secondary))
+                        .on_hover_text("Open an offline GPU dirty-rect demo tab")
+                        .clicked()
+                    {
+                        actions.open_demo = true;
+                    }
+                },
+                |ui| {
                     render_tab_strip_right_controls(
                         ui,
                         workspace,
                         backend_label,
                         adapter_name,
-                        actions,
+                        palette,
+                        update_badge,
+                        &mut right_actions,
                     );
-                });
-            });
+                },
+            );
+            actions.open_update_dialog |= right_actions.open_update_dialog;
+            actions.open_settings_dialog |= right_actions.open_settings_dialog;
+            actions.toggle_theme |= right_actions.toggle_theme;
+            actions.open_diagnostics_dialog |= right_actions.open_diagnostics_dialog;
+            actions.cycle_clipboard_policy |= right_actions.cycle_clipboard_policy;
+            actions.cycle_audio_policy |= right_actions.cycle_audio_policy;
         });
 }
 
+fn render_update_top_bar_button(
+    ui: &mut egui::Ui,
+    palette: UiPalette,
+    badge: &UpdateTopBarBadge,
+    actions: &mut UiFrameActions,
+) {
+    let (label, fill, stroke, text_color, hover) = match badge {
+        UpdateTopBarBadge::Idle => (
+            "Updates".to_owned(),
+            palette.card_bg,
+            palette.border_subtle,
+            palette.text_secondary,
+            "Check for RDPTab updates (GitHub Releases or configured local/SMB share)".to_owned(),
+        ),
+        UpdateTopBarBadge::Checking => (
+            "Checking…".to_owned(),
+            palette.card_bg,
+            palette.border_strong,
+            palette.text_secondary,
+            "Checking for updates…".to_owned(),
+        ),
+        UpdateTopBarBadge::Available(ver) => (
+            format!("Update v{ver}"),
+            palette.warning_bg,
+            palette.warning,
+            palette.warning,
+            format!("RDPTab v{ver} is available — click to review release notes and download"),
+        ),
+        UpdateTopBarBadge::Downloading(pct) => {
+            let lbl = pct.map_or_else(
+                || "Downloading…".to_owned(),
+                |p| format!("Downloading {p}%"),
+            );
+            (
+                lbl,
+                palette.accent_soft_bg,
+                palette.accent_glow,
+                palette.accent_glow,
+                "Downloading & verifying update in the background — click to view progress"
+                    .to_owned(),
+            )
+        }
+        UpdateTopBarBadge::ReadyToRestart(ver) => (
+            "Restart to Update".to_owned(),
+            palette.success_bg,
+            palette.success,
+            palette.success,
+            format!("RDPTab v{ver} is SHA-256 verified and staged — click to restart and install"),
+        ),
+    };
+
+    let btn = egui::Button::new(RichText::new(label).small().strong().color(text_color))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(10));
+    if ui.add(btn).on_hover_text(hover).clicked() {
+        actions.open_update_dialog = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_tab_strip_right_controls(
     ui: &mut egui::Ui,
     workspace: &TabWorkspace,
     backend_label: &str,
     adapter_name: &str,
+    palette: UiPalette,
+    update_badge: &UpdateTopBarBadge,
     actions: &mut UiFrameActions,
 ) {
+    render_update_top_bar_button(ui, palette, update_badge, actions);
+
     if ui
-        .small_button("Updates")
-        .on_hover_text(
-            "On-demand check for GitHub Releases updates (never phones home automatically)",
+        .small_button(
+            RichText::new("Settings")
+                .small()
+                .color(palette.text_secondary),
         )
+        .on_hover_text("Open Settings (Ctrl+,)")
         .clicked()
     {
-        actions.open_update_dialog = true;
+        actions.open_settings_dialog = true;
     }
 
-    ui.label(
-        RichText::new(format!("GPU: {backend_label}"))
+    let theme_label = if palette.is_dark { "Dark" } else { "Light" };
+    if ui
+        .small_button(
+            RichText::new(theme_label)
+                .small()
+                .color(palette.text_secondary),
+        )
+        .on_hover_text("Toggle Obsidian Dark / Slate Light appearance")
+        .clicked()
+    {
+        actions.toggle_theme = true;
+    }
+
+    let gpu_btn = egui::Button::new(
+        RichText::new(backend_label)
+            .monospace()
             .small()
-            .color(Color32::from_rgb(147, 197, 253)),
+            .color(palette.accent_glow),
     )
-    .on_hover_text(adapter_name);
+    .fill(palette.accent_soft_bg)
+    .stroke(Stroke::new(1.0, palette.border_subtle))
+    .corner_radius(CornerRadius::same(10));
+    if ui
+        .add(gpu_btn)
+        .on_hover_text(format!(
+            "{adapter_name} — click to open Diagnostics & Connection Inspector"
+        ))
+        .clicked()
+    {
+        actions.open_diagnostics_dialog = true;
+    }
 
     let clip_color = match workspace.clipboard_policy {
-        ClipboardPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
-        ClipboardPolicy::Disabled => Color32::from_rgb(252, 165, 165),
+        ClipboardPolicy::ActiveTabOnly => palette.accent_glow,
+        ClipboardPolicy::Disabled => palette.danger,
     };
     if ui
         .small_button(
@@ -2653,9 +3957,9 @@ fn render_tab_strip_right_controls(
     }
 
     let policy_color = match workspace.audio_policy {
-        AudioPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
-        AudioPolicy::AllUnmutedTabs => Color32::from_rgb(110, 231, 183),
-        AudioPolicy::Muted => Color32::from_rgb(252, 165, 165),
+        AudioPolicy::ActiveTabOnly => palette.accent_glow,
+        AudioPolicy::AllUnmutedTabs => palette.success,
+        AudioPolicy::Muted => palette.danger,
     };
     if ui
         .small_button(
@@ -2672,54 +3976,113 @@ fn render_tab_strip_right_controls(
     }
 
     if workspace.keyboard_grabbed {
-        ui.label(
-            RichText::new("GRAB (Ctrl+Alt+Home)")
-                .small()
-                .color(Color32::from_rgb(251, 191, 36)),
-        );
+        badge_frame(palette.warning_bg, palette.warning).show(ui, |ui| {
+            ui.label(
+                RichText::new("GRAB · Ctrl+Alt+Home")
+                    .small()
+                    .strong()
+                    .color(palette.warning),
+            );
+        });
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_tab_strip_pill(
     ui: &mut egui::Ui,
     tab: &TabModel,
+    tab_idx: usize,
+    total_tabs: usize,
     is_active: bool,
+    is_saved_host: bool,
     audio_policy: AudioPolicy,
     shared_folder_count: usize,
+    palette: UiPalette,
     actions: &mut UiFrameActions,
 ) {
     let dot_color = match tab.status {
-        TabStatus::Live { .. } => Color32::from_rgb(52, 211, 153),
+        TabStatus::Live { .. } => palette.success,
         TabStatus::AwaitingCredentials
         | TabStatus::AwaitingTlsTrust
         | TabStatus::Connecting
-        | TabStatus::Reconnecting { .. } => Color32::from_rgb(251, 191, 36),
-        TabStatus::Disconnected { .. } => Color32::from_gray(130),
-        TabStatus::Failed { .. } => Color32::from_rgb(248, 113, 113),
+        | TabStatus::Reconnecting { .. } => palette.warning,
+        TabStatus::Disconnected { .. } => palette.text_muted,
+        TabStatus::Failed { .. } => palette.danger,
     };
 
-    egui::Frame::new()
-        .fill(if is_active {
-            Color32::from_rgb(37, 99, 235)
-        } else {
-            Color32::from_gray(38)
-        })
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 4))
+    let (fill, stroke, title_color) = if is_active {
+        (palette.accent, palette.accent_glow, Color32::WHITE)
+    } else {
+        (palette.card_bg, palette.border_subtle, palette.text_primary)
+    };
+
+    let frame_resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(9, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter()
                     .circle_filled(dot_rect.center(), 4.0, dot_color);
-                if ui
-                    .add(
-                        egui::Label::new(RichText::new(&tab.host.name).color(Color32::WHITE))
-                            .sense(Sense::click()),
-                    )
-                    .clicked()
-                {
+                let title_resp = ui.add(
+                    egui::Label::new(RichText::new(&tab.host.name).strong().color(title_color))
+                        .sense(Sense::click_and_drag()),
+                );
+                if title_resp.clicked() {
                     actions.activate_tab = Some(tab.id);
                 }
+                if title_resp.middle_clicked() {
+                    actions.close_tab = Some(tab.id);
+                }
+                if title_resp.drag_started() {
+                    title_resp.dnd_set_drag_payload(tab.id);
+                }
+                title_resp
+                    .on_hover_text(format!(
+                        "{} · Drag to reorder · Middle-click to close · Right-click for menu",
+                        tab.host.endpoint()
+                    ))
+                    .context_menu(|ui| {
+                        if ui.button("Reconnect").clicked() {
+                            actions.reconnect_tab = Some((tab.id, false));
+                            ui.close();
+                        }
+                        if ui.button("Sign in with Different Account…").clicked() {
+                            actions.reconnect_tab = Some((tab.id, true));
+                            ui.close();
+                        }
+                        if ui.button("Duplicate Session").clicked() {
+                            actions.duplicate_tab = Some(tab.id);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if is_saved_host {
+                            if ui.button("Edit Host…").clicked() {
+                                actions.edit_saved_host = Some(tab.host.id.clone());
+                                ui.close();
+                            }
+                        } else if ui.button("Save to Connections…").clicked() {
+                            actions.save_tab_to_library = Some(tab.id);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Close Tab").clicked() {
+                            actions.close_tab = Some(tab.id);
+                            ui.close();
+                        }
+                        if total_tabs > 1 && ui.button("Close Other Tabs").clicked() {
+                            actions.close_other_tabs = Some(tab.id);
+                            ui.close();
+                        }
+                        if tab_idx + 1 < total_tabs
+                            && ui.button("Close Tabs to the Right").clicked()
+                        {
+                            actions.close_tabs_to_right = Some(tab.id);
+                            ui.close();
+                        }
+                    });
                 if tab.host.audio && tab.muted {
                     ui.label(
                         RichText::new("M")
@@ -2775,16 +4138,39 @@ fn render_tab_strip_pill(
                     )
                     .on_hover_text("Tab clipboard sync paused");
                 }
-                if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                if tab_close_button(ui, is_active, palette)
+                    .on_hover_text("Close tab (middle-click)")
+                    .clicked()
+                {
                     actions.close_tab = Some(tab.id);
                 }
             });
-        });
+        })
+        .response;
+
+    if let Some(dragged_id) = frame_resp.dnd_hover_payload::<TabId>()
+        && *dragged_id != tab.id
+    {
+        let drop_x = frame_resp.rect.left() - 2.0;
+        ui.painter().line_segment(
+            [
+                egui::Pos2::new(drop_x, frame_resp.rect.top()),
+                egui::Pos2::new(drop_x, frame_resp.rect.bottom()),
+            ],
+            Stroke::new(2.5, palette.accent_glow),
+        );
+    }
+    if let Some(dragged_id) = frame_resp.dnd_release_payload::<TabId>()
+        && *dragged_id != tab.id
+    {
+        actions.move_tab = Some((*dragged_id, tab.id));
+    }
 }
 
 fn render_audio_toolbar_controls(
     ui: &mut egui::Ui,
     tab: &TabModel,
+    audio_gain: f32,
     audio_policy: AudioPolicy,
     actions: &mut UiFrameActions,
 ) {
@@ -2794,14 +4180,36 @@ fn render_audio_toolbar_controls(
         return;
     }
 
-    if audio_policy == AudioPolicy::ActiveTabOnly
-        && !tab.muted
-        && ui
-            .selectable_label(tab.audio_keep_playing, "Keep BG")
-            .on_hover_text("Keep this tab's audio playing when switched to the background")
-            .clicked()
-    {
-        actions.toggle_tab_keep_audio = Some(tab.id);
+    if !tab.muted {
+        let mut gain = audio_gain.clamp(0.0, 1.0);
+        let pct = (gain * 100.0).round();
+        let vol_label = if audio_policy == AudioPolicy::ActiveTabOnly && tab.audio_keep_playing {
+            format!("{pct:.0}%·BG")
+        } else {
+            format!("{pct:.0}%")
+        };
+        ui.menu_button(RichText::new(vol_label).small(), |ui| {
+            ui.set_min_width(185.0);
+            ui.label(
+                RichText::new(format!("Tab Volume ({pct:.0}%)"))
+                    .small()
+                    .strong(),
+            );
+            let resp = ui.add(egui::Slider::new(&mut gain, 0.0..=1.0).show_value(false));
+            if resp.changed() {
+                actions.set_tab_audio_gain = Some((tab.id, gain));
+            }
+            if audio_policy == AudioPolicy::ActiveTabOnly {
+                ui.add_space(4.0);
+                let mut keep_bg = tab.audio_keep_playing;
+                if ui
+                    .checkbox(&mut keep_bg, "Keep playing in background")
+                    .changed()
+                {
+                    actions.toggle_tab_keep_audio = Some(tab.id);
+                }
+            }
+        });
     }
 
     let mute_text = if tab.muted {
@@ -2912,6 +4320,7 @@ fn render_clipboard_toolbar_controls(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_session_toolbar(
     root_ui: &mut egui::Ui,
     meta: &ActiveTabViewMeta,
@@ -2919,14 +4328,16 @@ fn render_session_toolbar(
     clipboard_policy: ClipboardPolicy,
     folders_popover_open: bool,
     keyboard_grabbed: &mut bool,
+    palette: UiPalette,
     actions: &mut UiFrameActions,
 ) {
     let tab_id = meta.tab.id;
     egui::Panel::top("session_toolbar")
         .frame(
-            egui::Frame::side_top_panel(root_ui.style())
-                .fill(Color32::from_rgb(22, 26, 34))
-                .inner_margin(Margin::symmetric(10, 4)),
+            egui::Frame::new()
+                .fill(palette.sub_toolbar_bg)
+                .stroke(Stroke::new(1.0, palette.border_subtle))
+                .inner_margin(Margin::symmetric(10, 5)),
         )
         .show(root_ui, |ui| {
             ui.horizontal(|ui| {
@@ -2986,7 +4397,13 @@ fn render_session_toolbar(
                     {
                         *keyboard_grabbed = !*keyboard_grabbed;
                     }
-                    render_audio_toolbar_controls(ui, &meta.tab, audio_policy, actions);
+                    render_audio_toolbar_controls(
+                        ui,
+                        &meta.tab,
+                        meta.audio_gain,
+                        audio_policy,
+                        actions,
+                    );
                     ui.separator();
                     let folder_count = meta.shared_folders.len();
                     let folder_label = if folder_count == 0 {
@@ -3024,17 +4441,300 @@ fn render_session_toolbar(
         });
 }
 
+fn render_welcome_hero_card(
+    ui: &mut egui::Ui,
+    backend_label: &str,
+    adapter_name: &str,
+    palette: UiPalette,
+    brand_icon: &TextureHandle,
+    actions: &mut UiFrameActions,
+) {
+    egui::Frame::new()
+        .fill(palette.chrome_bg)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(22))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.image((brand_icon.id(), Vec2::splat(52.0)));
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("RDPTab")
+                                .size(26.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        badge_frame(palette.accent_soft_bg, palette.border_strong).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .monospace()
+                                    .small()
+                                    .color(palette.accent_glow),
+                            );
+                        });
+                        badge_frame(palette.success_bg, palette.success).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{backend_label} · {adapter_name}"))
+                                    .small()
+                                    .color(palette.success),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Native GPU tabbed RDP & Hyper-V VMConnect — zero plaintext passwords, strict TLS TOFU, and per-tab audio & clipboard isolation.",
+                        )
+                        .color(palette.text_secondary),
+                    );
+                });
+            });
+
+            ui.add_space(16.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(primary_button("+ Add Host", palette)).clicked() {
+                    actions.open_add_host = true;
+                }
+                if ui.button("+ Add Credential").clicked() {
+                    actions.open_add_credential = true;
+                }
+                if ui.button("Quick Switcher (Ctrl+K)").clicked() {
+                    actions.open_quick_switcher = true;
+                }
+                if ui
+                    .button(RichText::new("Offline GPU Demo").color(palette.text_secondary))
+                    .clicked()
+                {
+                    actions.open_demo = true;
+                }
+            });
+        });
+}
+
+fn render_welcome_dashboard(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    backend_label: &str,
+    adapter_name: &str,
+    palette: UiPalette,
+    brand_icon: &TextureHandle,
+    actions: &mut UiFrameActions,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt("welcome_dashboard_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let max_w = 820.0_f32.min((ui.available_width() - 48.0).max(320.0));
+            let side_pad = ((ui.available_width() - max_w) * 0.5).max(16.0);
+            ui.add_space(36.0);
+
+            ui.horizontal(|ui| {
+                ui.add_space(side_pad);
+                ui.vertical(|ui| {
+                    ui.set_width(max_w);
+                    render_welcome_hero_card(
+                        ui,
+                        backend_label,
+                        adapter_name,
+                        palette,
+                        brand_icon,
+                        actions,
+                    );
+
+                    if !library.hosts.is_empty() {
+                        ui.add_space(22.0);
+                        ui.label(
+                            RichText::new(format!("QUICK LAUNCH ({})", library.hosts.len()))
+                                .small()
+                                .strong()
+                                .color(palette.text_muted),
+                        );
+                        ui.add_space(8.0);
+                        render_welcome_host_cards(ui, library, max_w, palette, actions);
+                    }
+
+                    ui.add_space(22.0);
+                    render_welcome_shortcuts_strip(ui, palette);
+                    ui.add_space(24.0);
+                });
+            });
+        });
+}
+
+fn render_welcome_host_card(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    host: &HostEntry,
+    card_w: f32,
+    palette: UiPalette,
+    actions: &mut UiFrameActions,
+) {
+    let cred_name = host
+        .credential_id
+        .as_deref()
+        .and_then(|id| library.credential_by_id(id))
+        .map(|c| c.name.as_str());
+    let kind_badge = match host.transport {
+        TransportKind::Standard => "RDP",
+        TransportKind::HyperVVmConnect { .. } => "Hyper-V",
+    };
+
+    let frame_resp = egui::Frame::new()
+        .fill(palette.card_bg)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            let inner_w = (card_w - 30.0).max(120.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&host.name)
+                                .size(15.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            badge_frame(palette.accent_soft_bg, palette.border_subtle).show(
+                                ui,
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(kind_badge)
+                                            .small()
+                                            .color(palette.accent_glow),
+                                    );
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(host.endpoint())
+                            .monospace()
+                            .small()
+                            .color(palette.text_secondary),
+                    );
+                    ui.add_space(4.0);
+                    if let Some(cn) = cred_name {
+                        ui.label(
+                            RichText::new(format!("Cred: {cn}"))
+                                .small()
+                                .color(palette.accent_glow),
+                        );
+                    } else if let Some(u) = &host.username {
+                        ui.label(RichText::new(u).small().color(palette.text_muted));
+                    } else {
+                        ui.label(
+                            RichText::new("Prompt / Saved CredMan")
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                    }
+                    ui.add_space(12.0);
+                    if ui
+                        .add_sized(Vec2::new(inner_w, 28.0), primary_button("Connect", palette))
+                        .on_hover_text(format!("Open RDP tab for {}", host.endpoint()))
+                        .clicked()
+                    {
+                        actions.connect_host = Some(host.clone());
+                    }
+                },
+            );
+        });
+    if frame_resp
+        .response
+        .interact(Sense::click())
+        .double_clicked()
+    {
+        actions.connect_host = Some(host.clone());
+    }
+}
+
+fn render_welcome_host_cards(
+    ui: &mut egui::Ui,
+    library: &HostLibrary,
+    max_w: f32,
+    palette: UiPalette,
+    actions: &mut UiFrameActions,
+) {
+    let cols = if max_w >= 720.0 {
+        3
+    } else if max_w >= 460.0 {
+        2
+    } else {
+        1
+    };
+    let gap = 12.0;
+    #[allow(clippy::cast_precision_loss)]
+    let card_w = ((max_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+
+    for row in library.hosts.chunks(cols) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for host in row {
+                render_welcome_host_card(ui, library, host, card_w, palette, actions);
+            }
+        });
+        ui.add_space(gap);
+    }
+}
+
+fn render_welcome_shortcuts_strip(ui: &mut egui::Ui, palette: UiPalette) {
+    egui::Frame::new()
+        .fill(palette.sub_toolbar_bg)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
+                for (keys, desc) in [
+                    ("Ctrl+K", "Quick Switcher"),
+                    ("Ctrl+Alt+G", "Live Tab Wall"),
+                    ("F11", "Borderless Fullscreen"),
+                    ("Ctrl+Alt+Home", "Grab / Release Keys"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        badge_frame(palette.card_bg, palette.border_strong).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(keys)
+                                    .monospace()
+                                    .small()
+                                    .color(palette.accent_glow),
+                            );
+                        });
+                        ui.label(RichText::new(desc).small().color(palette.text_secondary));
+                    });
+                }
+            });
+        });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_central_area(
     root_ui: &mut egui::Ui,
     workspace: &TabWorkspace,
+    library: &HostLibrary,
     active_meta: Option<&ActiveTabViewMeta>,
     wall_tiles: &[TabWallTileMeta],
     tab_wall_state: &mut TabWallState,
     allow_wall_keyboard_nav: bool,
+    viewport_aspect: Option<f32>,
     pixels_per_point: f32,
     backend_label: &str,
     adapter_name: &str,
+    palette: UiPalette,
+    brand_icon: &TextureHandle,
     actions: &mut UiFrameActions,
     tab_wall_actions: &mut TabWallActions,
 ) -> (Option<Rect>, Option<Rect>) {
@@ -3042,30 +4742,18 @@ fn render_central_area(
     let mut draw_out = None;
 
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(Color32::from_rgb(15, 18, 24)))
+        .frame(egui::Frame::NONE.fill(palette.canvas_bg))
         .show(root_ui, |ui| {
             if workspace.tabs().is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.heading("Welcome to RDPTab");
-                        ui.add_space(6.0);
-                        ui.label(format!(
-                            "Active GPU backend: {backend_label} ({adapter_name})"
-                        ));
-                        ui.label(
-                            "Live IronRDP engine ready — hosts.toml library, read-only .rdp watch, strict TLS TOFU & zero-swizzle GPU pipeline.",
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Launch Offline GPU Demo Tab").clicked() {
-                                actions.open_demo = true;
-                            }
-                            if ui.button("Quick Switcher (Ctrl+K)").clicked() {
-                                actions.open_quick_switcher = true;
-                            }
-                        });
-                    });
-                });
+                render_welcome_dashboard(
+                    ui,
+                    library,
+                    backend_label,
+                    adapter_name,
+                    palette,
+                    brand_icon,
+                    actions,
+                );
                 return;
             }
 
@@ -3075,6 +4763,8 @@ fn render_central_area(
                     wall_tiles,
                     tab_wall_state,
                     allow_wall_keyboard_nav,
+                    viewport_aspect,
+                    palette,
                     tab_wall_actions,
                 );
                 return;
@@ -3119,6 +4809,7 @@ fn render_auto_reconnect_banner(
         });
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_active_tab_body(
     ui: &mut egui::Ui,
     meta: &ActiveTabViewMeta,
@@ -3134,18 +4825,59 @@ fn render_active_tab_body(
     match &meta.tab.status {
         TabStatus::Live { .. } => {
             let avail = ui.available_rect_before_wrap();
+            if meta.tab.scale_mode == ScaleMode::OneToOne {
+                let ppp = pixels_per_point.max(0.5);
+                let content_w = f32::from(meta.remote_size.0.max(1)) / ppp;
+                let content_h = f32::from(meta.remote_size.1.max(1)) / ppp;
+                if content_w > avail.width() + 1.0 || content_h > avail.height() + 1.0 {
+                    let mut draw_rect = avail;
+                    let scroll_out = egui::ScrollArea::both()
+                        .id_salt(("rdp_1to1_scroll", active_id.0))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(content_w, content_h),
+                                Sense::hover(),
+                            );
+                            draw_rect = rect;
+                            let clip = ui.clip_rect().intersect(avail);
+                            if let Some((visible, uv_rect)) =
+                                compute_visible_blit_and_uv(clip, rect)
+                            {
+                                let nearest =
+                                    is_pixel_exact_match(rect, pixels_per_point, meta.remote_size);
+                                ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                                    visible,
+                                    DesktopBlitCallback {
+                                        tab_id: active_id.0,
+                                        uv_rect,
+                                        nearest,
+                                    },
+                                ));
+                            }
+                        });
+                    let visible_clip = scroll_out.inner_rect.intersect(avail);
+                    return (Some(visible_clip), Some(draw_rect));
+                }
+            }
+
             let draw = compute_viewport_draw_rect(
                 avail,
                 meta.remote_size,
                 meta.tab.scale_mode,
                 pixels_per_point,
             );
-            ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-                draw,
-                DesktopBlitCallback {
-                    tab_id: active_id.0,
-                },
-            ));
+            if let Some((visible, uv_rect)) = compute_visible_blit_and_uv(avail, draw) {
+                let nearest = is_pixel_exact_match(draw, pixels_per_point, meta.remote_size);
+                ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                    visible,
+                    DesktopBlitCallback {
+                        tab_id: active_id.0,
+                        uv_rect,
+                        nearest,
+                    },
+                ));
+            }
             (Some(avail), Some(draw))
         }
         TabStatus::Connecting
@@ -3361,11 +5093,80 @@ fn build_winit_custom_cursor(
     }
 }
 
-fn apply_egui_theme(ctx: &egui::Context, theme: SystemTheme) {
-    match theme {
-        SystemTheme::Dark => ctx.set_visuals(egui::Visuals::dark()),
-        SystemTheme::Light => ctx.set_visuals(egui::Visuals::light()),
+fn load_saved_window_placement(path: Option<&std::path::Path>) -> Option<WindowPlacement> {
+    let path = path?;
+    match WindowPlacement::load_from_file(path) {
+        Ok(saved) => saved,
+        Err(err) => {
+            warn!(%err, path = %path.display(), "Failed to load window_state.toml; using default window size");
+            None
+        }
     }
+}
+
+fn build_initial_window_attributes(
+    event_loop: &ActiveEventLoop,
+    saved_placement: Option<WindowPlacement>,
+    sidebar_open: &mut bool,
+) -> (WindowAttributes, bool) {
+    let mut attrs = WindowAttributes::default()
+        .with_title("RDPTab")
+        // On Windows, keep the window hidden until DWM chrome, PE resource icons,
+        // and Shell AppUserModelID/RelaunchIconResource properties are stamped on
+        // the HWND so Explorer's taskbar never snapshots a generic fallback icon.
+        .with_visible(!cfg!(windows));
+    #[cfg(windows)]
+    {
+        if let Ok(res_icon) = Icon::from_resource(1, None) {
+            attrs = attrs
+                .with_window_icon(Some(res_icon.clone()))
+                .with_taskbar_icon(Some(res_icon));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let window_icon = Icon::from_rgba(
+            include_bytes!("../../../packaging/assets/rdptab-64.rgba").to_vec(),
+            64,
+            64,
+        )
+        .ok();
+        attrs = attrs.with_window_icon(window_icon);
+    }
+
+    let mut restore_maximized = false;
+    if let Some(saved) = saved_placement {
+        let monitors: Vec<MonitorRect> = event_loop
+            .available_monitors()
+            .map(|m| {
+                let pos = m.position();
+                let sz = m.size();
+                MonitorRect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: sz.width,
+                    height: sz.height,
+                }
+            })
+            .collect();
+        let resolved = saved.resolve_for_monitors(&monitors);
+        *sidebar_open = resolved.sidebar_open;
+        attrs = attrs.with_inner_size(PhysicalSize::new(resolved.width, resolved.height));
+        if cfg!(windows) {
+            // Defer maximization until after hidden icon/shell-property setup so
+            // winit does not trigger an early `SW_MAXIMIZE` before `ShowWindow`.
+            restore_maximized = resolved.maximized;
+        } else {
+            attrs = attrs.with_maximized(resolved.maximized);
+        }
+        if let Some((x, y)) = resolved.position {
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+        }
+    } else {
+        attrs = attrs.with_inner_size(LogicalSize::new(1360.0, 820.0));
+    }
+
+    (attrs, restore_maximized)
 }
 
 impl ApplicationHandler<UiWake> for RdpTabApp {
@@ -3373,16 +5174,10 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
         if self.window.is_some() {
             return;
         }
-        let window_icon = Icon::from_rgba(
-            include_bytes!("../../../packaging/assets/rdptab-64.rgba").to_vec(),
-            64,
-            64,
-        )
-        .ok();
-        let attrs = WindowAttributes::default()
-            .with_title("RDPTab")
-            .with_inner_size(LogicalSize::new(1360.0, 820.0))
-            .with_window_icon(window_icon);
+        let saved = self.saved_window_placement.take();
+        let (attrs, restore_maximized) =
+            build_initial_window_attributes(event_loop, saved, &mut self.sidebar_open);
+
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -3394,12 +5189,32 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
             }
         };
 
+        let resumed_start = Instant::now();
         if let Ok(handle) = window.window_handle()
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
             apply_native_window_chrome(win32.hwnd.get(), self.system_theme);
+            apply_native_window_icon(win32.hwnd.get());
+            apply_native_window_shell_properties(win32.hwnd.get(), "BlueBlock.RDPTab");
         }
 
+        // Reveal the dark-brushed, icon-stamped native window immediately before DX12/GPU
+        // initialization so startup feels instantaneous with zero white flash, and so
+        // maximized windows report their final extent before swapchain configuration.
+        #[cfg(windows)]
+        {
+            if restore_maximized {
+                window.set_maximized(true);
+            }
+            window.set_visible(true);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = restore_maximized;
+        }
+        let visible_ms = resumed_start.elapsed().as_millis();
+
+        let gpu_start = Instant::now();
         let gpu = match GpuState::new(&window) {
             Ok(g) => g,
             Err(err) => {
@@ -3410,6 +5225,13 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
                 return;
             }
         };
+        tracing::info!(
+            visible_ms,
+            gpu_init_ms = gpu_start.elapsed().as_millis(),
+            backend = %gpu.backend_label,
+            adapter = %gpu.adapter_name,
+            "RDPTab window and GPU initialized"
+        );
 
         #[allow(clippy::cast_possible_truncation)]
         let native_ppp = window.scale_factor() as f32;
@@ -3425,14 +5247,19 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
         self.window = Some(window);
         self.gpu = Some(gpu);
         self.egui_winit = Some(egui_winit);
+        self.record_window_placement();
+
+        self.restore_previous_sessions();
+        self.startup_restore_done = true;
 
         let initial_hosts = self.options.initial_hosts.clone();
         for host in initial_hosts {
-            self.open_live_tab(host);
+            self.open_or_focus_host(host);
         }
         for _ in 0..self.options.demo_tabs {
             self.open_demo_tab(None);
         }
+        self.record_window_placement();
         if let Some(win) = &self.window {
             win.request_redraw();
         }
@@ -3464,6 +5291,12 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.drain_keyboard_hook();
+        if self.drain_single_instance_ipc() > 0
+            && let Some(win) = &self.window
+        {
+            win.request_redraw();
+        }
         self.poll_tab_clipboards();
         let (reconnected, reconnect_deadline) = self.tick_auto_reconnects(Instant::now());
         if reconnected && let Some(win) = &self.window {
@@ -3525,13 +5358,44 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                if self.window_placement.confirm_close_live_tabs
+                    && self.workspace.active_session_count() > 0
+                    && !self.confirm_close_open
+                {
+                    self.release_active_tab_inputs();
+                    self.restore_local_cursor();
+                    self.pointer_state.desktop_focused = false;
+                    self.confirm_close_open = true;
+                    self.sync_keyboard_grab_hook();
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                    return;
+                }
+                self.persist_window_placement();
                 self.shutdown_all_sessions();
                 event_loop.exit();
+            }
+            WindowEvent::DroppedFile(path) => {
+                let is_rdp = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rdp"));
+                if is_rdp {
+                    self.open_rdp_file_path(&path);
+                    if let Some(win) = &self.window {
+                        win.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Moved(_) => {
+                self.record_window_placement();
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(new_size.width, new_size.height);
                 }
+                self.record_window_placement();
                 if let Some(win) = &self.window {
                     win.request_redraw();
                 }
@@ -3570,18 +5434,26 @@ impl RdpTabApp {
                     && let Some(rt) = self.tab_runtimes.get_mut(&active_id)
                     && let Some(handle) = &rt.handle
                 {
-                    handle.send_input_ops(&mut rt.input_state, modifier_ops(mods.state()));
+                    handle.send_input_ops(
+                        &mut rt.input_state,
+                        modifier_ops_with_hook(mods.state(), self.hook_win_down != 0),
+                    );
                 }
                 false
             }
             WindowEvent::Focused(true) => {
+                self.window_focused = true;
                 self.sync_clipboard_arbitration();
+                self.sync_keyboard_grab_hook();
                 false
             }
             WindowEvent::Focused(false) => {
+                self.window_focused = false;
+                self.hook_win_down = 0;
                 self.physical_mods.clear();
                 self.release_active_tab_inputs();
                 self.restore_local_cursor();
+                self.sync_keyboard_grab_hook();
                 false
             }
             WindowEvent::CursorLeft { .. } => {
@@ -3640,6 +5512,74 @@ impl RdpTabApp {
         }
         false
     }
+}
+
+fn render_confirm_close_modal(
+    ctx: &egui::Context,
+    active_count: usize,
+    open: &mut bool,
+    confirm_pref: &mut bool,
+    palette: UiPalette,
+) -> (bool, bool) {
+    let mut quit_now = false;
+    let mut pref_changed = false;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return (false, false);
+    }
+    let mut keep_open = *open;
+    let mut cancel_clicked = false;
+    egui::Window::new("Disconnect Active Sessions?")
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(380.0)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            let noun = if active_count == 1 {
+                "active RDP session"
+            } else {
+                "active RDP sessions"
+            };
+            ui.label(
+                RichText::new(format!(
+                    "You have {active_count} {noun}. Disconnect and quit RDPTab?"
+                ))
+                .color(palette.text_primary),
+            );
+            ui.add_space(10.0);
+            if ui
+                .checkbox(
+                    confirm_pref,
+                    "Ask before closing when live sessions are open",
+                )
+                .changed()
+            {
+                pref_changed = true;
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let quit_btn = egui::Button::new(
+                        RichText::new("Disconnect & Quit")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(palette.danger)
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add(quit_btn).clicked() {
+                        quit_now = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+        });
+    *open = keep_open && !cancel_clicked;
+    (quit_now, pref_changed)
 }
 
 #[cfg(test)]

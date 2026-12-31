@@ -41,12 +41,19 @@ impl std::fmt::Debug for SecretCredential {
     }
 }
 
-/// Formats the canonical OS credential target name for a `host:port` endpoint.
+/// Formats the canonical OS credential target name for a `host:port` endpoint
+/// or a named credential key (for example, `cred/<id>`).
 pub fn credential_target_name(endpoint: &str) -> String {
     format!(
         "{CREDENTIAL_TARGET_PREFIX}{}",
         endpoint.trim().to_ascii_lowercase()
     )
+}
+
+/// Returns the collision-proof OS credential store lookup key for a named
+/// reusable credential (`cred/<id>` -> `RDPTab/cred/<id>` in Windows Credential Manager).
+pub fn named_credential_key(credential_id: &str) -> String {
+    format!("cred/{}", credential_id.trim().to_ascii_lowercase())
 }
 
 /// Cross-platform OS credential store boundary.

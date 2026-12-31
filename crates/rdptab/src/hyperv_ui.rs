@@ -123,6 +123,7 @@ pub fn vm_to_host_entry(vm: &HyperVVmInfo) -> HostEntry {
         port: 2179,
         username: None,
         domain: None,
+        credential_id: None,
         gateway: None,
         auth: AuthMode::SspiSso,
         scale_mode: ScaleMode::FitResize,

@@ -80,11 +80,26 @@ pub struct UpdateCheckResult {
     /// Explanation when in-place self-update is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_update_disabled_reason: Option<String>,
-    /// Feed endpoint queried.
+    /// Feed endpoint queried (GitHub API URL or local/SMB folder path).
     pub feed_url: String,
+    /// Human-readable source label (`"GitHub Releases"` or `"Local / SMB Share"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
     /// First concise summary line from the release notes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes_summary: Option<String>,
+    /// Full release notes text (capped at 16 KB) for scrollable display in the Updates modal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    /// Local or UNC/SMB path to an installer `.msi` when checking a local/SMB update share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_msi_path: Option<String>,
+    /// Expected SHA-256 hex digest from a local/SMB `version.txt` stamp, if provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    /// Raw `version.txt` build stamp content from a local/SMB share (written locally on install).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_stamp_text: Option<String>,
     /// ISO-8601 release publication timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
@@ -124,18 +139,98 @@ impl UpdateCheckResult {
             self_update_supported: false,
             self_update_disabled_reason: None,
             feed_url: feed_url.to_owned(),
+            source_label: None,
             notes_summary: None,
+            release_notes: None,
+            local_msi_path: None,
+            expected_sha256: None,
+            build_stamp_text: None,
             published_at: None,
             error: Some(message.into()),
         }
     }
 
-    /// Returns `true` when the release provides both a validated Windows `.msi` and `SHA256SUMS`.
+    /// Returns `true` when the release provides a verified Windows `.msi` source
+    /// (either GitHub `.msi` + `SHA256SUMS` or a local/SMB share `.msi`).
     pub const fn has_verified_msi_source(&self) -> bool {
-        self.msi_download_url.is_some()
+        (self.msi_download_url.is_some()
             && self.msi_asset_name.is_some()
-            && self.sha256sums_url.is_some()
+            && self.sha256sums_url.is_some())
+            || (self.local_msi_path.is_some() && self.msi_asset_name.is_some())
     }
+}
+
+/// Parsed `key=value` build stamp (`version.txt`) used by local/SMB update shares.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildStamp {
+    /// Semantic version (e.g. `0.1.0-rc.4`).
+    pub version: Option<String>,
+    /// Build timestamp or identifier (e.g. `2026-12-31T18:00:00Z`).
+    pub built: Option<String>,
+    /// Normalized lowercase 64-character SHA-256 hex digest of the installer file.
+    pub sha256: Option<String>,
+    /// Sanitized installer filename inside the share directory (e.g. `rdptab-setup.msi`).
+    pub file: Option<String>,
+}
+
+/// Parses an OpenChamber/PiChamber-compatible `key=value` `version.txt` build stamp.
+pub fn parse_build_stamp_text(text: &str) -> BuildStamp {
+    let mut out = BuildStamp::default();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "version" => out.version = Some(normalize_version_str(val)),
+            "built" => out.built = Some(val.to_owned()),
+            "sha256" => out.sha256 = normalize_sha256_hex(val),
+            "file" | "installer" => out.file = sanitize_msi_filename(val),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns `true` when `remote` and `local` build stamps represent the exact same build.
+pub fn is_same_build_stamp(remote: &BuildStamp, local: &BuildStamp) -> bool {
+    if let (Some(r_sha), Some(l_sha)) = (&remote.sha256, &local.sha256) {
+        return r_sha == l_sha;
+    }
+    if remote.sha256.is_none()
+        && let (Some(rv), Some(lv), Some(rb), Some(lb)) =
+            (&remote.version, &local.version, &remote.built, &local.built)
+    {
+        return rv == lv && rb == lb;
+    }
+    false
+}
+
+/// Formats a human-readable build label from a [`BuildStamp`] (e.g. `0.1.0-rc.4 (2026-12-31)`).
+pub fn format_build_stamp_version(stamp: &BuildStamp, fallback_version: &str) -> String {
+    let base = stamp
+        .version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || normalize_version_str(fallback_version),
+            ToOwned::to_owned,
+        );
+    if let Some(built) = stamp.built.as_deref().filter(|s| !s.is_empty()) {
+        return format!("{base} ({built})");
+    }
+    if let Some(sha) = stamp.sha256.as_deref().filter(|s| s.len() >= 8) {
+        return format!("{base} ({})", &sha[..8]);
+    }
+    base
 }
 
 /// Structured result returned by opt-in verified MSI installation (`rdptab update --install`).
@@ -426,11 +521,12 @@ fn parse_single_release_object(
         .unwrap_or(DEFAULT_RELEASES_PAGE_URL);
     let _ = validate_github_download_url(raw_release_url)?;
 
-    let notes_summary = obj
+    let raw_body = obj
         .get("body")
         .or_else(|| obj.get("notes_summary"))
-        .and_then(serde_json::Value::as_str)
-        .and_then(extract_notes_summary);
+        .and_then(serde_json::Value::as_str);
+    let notes_summary = raw_body.and_then(extract_notes_summary);
+    let release_notes = raw_body.and_then(sanitize_release_notes);
 
     let published_at = obj
         .get("published_at")
@@ -495,7 +591,12 @@ fn parse_single_release_object(
         self_update_supported: false,
         self_update_disabled_reason: None,
         feed_url: feed_url.to_owned(),
+        source_label: Some("GitHub Releases".to_owned()),
         notes_summary,
+        release_notes,
+        local_msi_path: None,
+        expected_sha256: None,
+        build_stamp_text: None,
         published_at,
         error: None,
     };
@@ -618,9 +719,44 @@ fn extract_notes_summary(raw: &str) -> Option<String> {
     None
 }
 
+fn sanitize_release_notes(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .take(16_384)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_and_compares_build_stamps_for_local_share_updates() {
+        let sha = "a".repeat(64);
+        let stamp = parse_build_stamp_text(&format!(
+            "# RDPTab custom build\nversion=v0.1.0-rc.4\nbuilt=2026-12-31T18:00:00Z\nsha256={}\nfile=rdptab-setup.msi\n",
+            sha.to_uppercase()
+        ));
+        assert_eq!(stamp.version.as_deref(), Some("0.1.0-rc.4"));
+        assert_eq!(stamp.built.as_deref(), Some("2026-12-31T18:00:00Z"));
+        assert_eq!(stamp.sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(stamp.file.as_deref(), Some("rdptab-setup.msi"));
+        assert_eq!(
+            format_build_stamp_version(&stamp, "0.1.0"),
+            "0.1.0-rc.4 (2026-12-31T18:00:00Z)"
+        );
+        assert!(is_same_build_stamp(&stamp, &stamp));
+        let mut different = stamp.clone();
+        different.sha256 = Some("b".repeat(64));
+        assert!(!is_same_build_stamp(&stamp, &different));
+    }
 
     #[test]
     fn compares_semver_including_numeric_prerelease_segments() {

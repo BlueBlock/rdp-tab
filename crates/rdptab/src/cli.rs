@@ -8,6 +8,9 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "rdptab", version, about)]
 pub struct Cli {
+    /// Force opening a separate `RDPTab` window instead of handing off to an already-running instance.
+    #[arg(long, global = true)]
+    pub new_window: bool,
     /// Optional subcommand; omitting launches the tabbed desktop GUI.
     #[command(subcommand)]
     pub command: Option<Commands>,

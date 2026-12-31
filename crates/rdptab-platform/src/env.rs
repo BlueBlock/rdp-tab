@@ -50,6 +50,30 @@ pub fn hosts_library_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("hosts.toml"))
 }
 
+/// Returns the default path to `window_state.toml` (saved window size, position, and chrome state).
+pub fn window_state_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("window_state.toml"))
+}
+
+/// Sets the Windows explicit `AppUserModelID` (`BlueBlock.RDPTab`) before creating any
+/// window so the taskbar icon, grouping, and pinning match the installed Start Menu and
+/// Desktop shortcuts. No-op on non-Windows platforms.
+pub fn set_app_user_model_id(app_id: &str) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        use windows::core::HSTRING;
+
+        let wide = HSTRING::from(app_id);
+        // SAFETY: Standard Win32 shell call accepting a null-terminated UTF-16 string.
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&wide) };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app_id;
+    }
+}
+
 /// Returns the per-user crash/startup error log path (`last-error.log`).
 pub fn error_log_path() -> Option<PathBuf> {
     #[cfg(windows)]

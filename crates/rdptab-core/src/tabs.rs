@@ -238,6 +238,8 @@ pub enum KeyChord {
     KeyG,
     /// Letter `K` (Quick Switcher).
     KeyK,
+    /// Comma `,` (`Ctrl+,` Settings).
+    Comma,
     /// Number key `1`..=`9`.
     Digit(u8),
 }
@@ -259,6 +261,8 @@ pub enum ChordAction {
     ToggleFullscreen,
     /// Open the fuzzy Quick Switcher (`Ctrl+K`).
     OpenQuickSwitcher,
+    /// Open the Settings modal (`Ctrl+,`).
+    OpenSettings,
 }
 
 /// Pure-Rust workspace managing open tabs, active focus, keyboard grab, and
@@ -394,6 +398,70 @@ impl TabWorkspace {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
+    /// Finds an already-open tab matching `host` (preferring an exact non-empty saved host ID,
+    /// falling back to canonical endpoint + transport kind).
+    pub fn find_tab_for_host(&self, host: &HostEntry) -> Option<TabId> {
+        if !host.id.trim().is_empty()
+            && let Some(tab) = self.tabs.iter().find(|t| t.host.id == host.id)
+        {
+            return Some(tab.id);
+        }
+        let target_endpoint = host.endpoint().to_ascii_lowercase();
+        self.tabs
+            .iter()
+            .find(|t| {
+                t.host.endpoint().to_ascii_lowercase() == target_endpoint
+                    && t.host.transport == host.transport
+            })
+            .map(|t| t.id)
+    }
+
+    /// Reorders `from_id` into the slot currently occupied by `to_id` in tab-strip order.
+    pub fn move_tab(&mut self, from_id: TabId, to_id: TabId) -> bool {
+        if from_id == to_id {
+            return false;
+        }
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == from_id) else {
+            return false;
+        };
+        let Some(to_idx) = self.tabs.iter().position(|t| t.id == to_id) else {
+            return false;
+        };
+        let moved = self.tabs.remove(from_idx);
+        self.tabs.insert(to_idx, moved);
+        true
+    }
+
+    /// Returns the IDs of every tab other than `keep_id` in strip order.
+    pub fn other_tab_ids(&self, keep_id: TabId) -> Vec<TabId> {
+        self.tabs
+            .iter()
+            .filter(|t| t.id != keep_id)
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Returns the IDs of every tab strictly to the right of `id` in strip order.
+    pub fn tab_ids_to_right(&self, id: TabId) -> Vec<TabId> {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return Vec::new();
+        };
+        self.tabs[idx + 1..].iter().map(|t| t.id).collect()
+    }
+
+    /// Returns the count of tabs with an active or in-progress connection.
+    pub fn active_session_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    TabStatus::Live { .. } | TabStatus::Connecting | TabStatus::Reconnecting { .. }
+                )
+            })
+            .count()
+    }
+
     /// Returns `true` if `id` is currently permitted to synchronize with the local host clipboard.
     pub fn tab_owns_clipboard(&self, id: TabId) -> bool {
         if self.tab_wall_open || self.clipboard_policy == ClipboardPolicy::Disabled {
@@ -464,6 +532,7 @@ impl TabWorkspace {
             if mods.ctrl && !mods.alt {
                 match (mods.shift, key) {
                     (false, KeyChord::KeyK) => return Some(ChordAction::OpenQuickSwitcher),
+                    (false, KeyChord::Comma) => return Some(ChordAction::OpenSettings),
                     (false, KeyChord::Tab) => return Some(ChordAction::NextTab),
                     (true, KeyChord::Tab) => return Some(ChordAction::PreviousTab),
                     _ => {}
@@ -616,5 +685,26 @@ mod tests {
         assert_eq!(ws.cycle_tab(-1), Some(t3));
         ws.close_tab(t3);
         assert_eq!(ws.active_tab_id(), Some(t2));
+    }
+
+    #[test]
+    fn find_reorder_and_bulk_tab_queries_work() {
+        let mut ws = TabWorkspace::new();
+        let h1 = sample_host("h1.example.invalid");
+        let h2 = sample_host("h2.example.invalid");
+        let h3 = sample_host("h3.example.invalid");
+        let t1 = ws.open_tab(h1.clone());
+        let t2 = ws.open_tab(h2);
+        let t3 = ws.open_tab(h3);
+
+        assert_eq!(ws.find_tab_for_host(&h1), Some(t1));
+        assert_eq!(ws.active_session_count(), 3);
+        assert_eq!(ws.tab_ids_to_right(t1), vec![t2, t3]);
+        assert_eq!(ws.other_tab_ids(t2), vec![t1, t3]);
+
+        assert!(ws.move_tab(t3, t1));
+        let ids: Vec<TabId> = ws.tabs().iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![t3, t1, t2]);
+        assert!(!ws.move_tab(t1, t1));
     }
 }

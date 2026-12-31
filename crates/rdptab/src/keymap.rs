@@ -74,6 +74,7 @@ pub fn map_local_chord_key(key: PhysicalKey) -> Option<KeyChord> {
         PhysicalKey::Code(KeyCode::Enter) => Some(KeyChord::Enter),
         PhysicalKey::Code(KeyCode::KeyG) => Some(KeyChord::KeyG),
         PhysicalKey::Code(KeyCode::KeyK) => Some(KeyChord::KeyK),
+        PhysicalKey::Code(KeyCode::Comma) => Some(KeyChord::Comma),
         PhysicalKey::Code(KeyCode::Digit1) => Some(KeyChord::Digit(1)),
         PhysicalKey::Code(KeyCode::Digit2) => Some(KeyChord::Digit(2)),
         PhysicalKey::Code(KeyCode::Digit3) => Some(KeyChord::Digit(3)),
@@ -110,13 +111,14 @@ pub fn is_modifier(key_code: KeyCode) -> bool {
     )
 }
 
-/// Converts a `winit` [`ModifiersState`] into four synchronized RDP modifier operations.
-pub fn modifier_ops(state: ModifiersState) -> [InputOp; 4] {
+/// Converts a `winit` [`ModifiersState`] into four synchronized RDP modifier operations
+/// while preserving a `Win` (`Super`) key held via the low-level OS keyboard grab hook.
+pub fn modifier_ops_with_hook(state: ModifiersState, hook_win_held: bool) -> [InputOp; 4] {
     [
         (state.shift_key(), SHIFT_LEFT),
         (state.control_key(), CONTROL_LEFT),
         (state.alt_key(), ALT_LEFT),
-        (state.super_key(), LOGO_LEFT),
+        (state.super_key() || hook_win_held, LOGO_LEFT),
     ]
     .map(|(pressed, sc)| {
         if pressed {
@@ -231,10 +233,61 @@ pub fn compute_viewport_draw_rect(
     }
 }
 
+/// Intersects `draw_rect` with the visible `clip_rect` and returns `(visible_rect, uv_rect)`
+/// so GPU blit viewports always remain strictly within the render target even during `1:1` scrolling.
+#[must_use]
+pub fn compute_visible_blit_and_uv(clip_rect: Rect, draw_rect: Rect) -> Option<(Rect, [f32; 4])> {
+    let visible = draw_rect.intersect(clip_rect);
+    let dw = draw_rect.width();
+    let dh = draw_rect.height();
+    if visible.width() < 1.0 || visible.height() < 1.0 || dw < 1.0 || dh < 1.0 {
+        return None;
+    }
+    let u0 = ((visible.left() - draw_rect.left()) / dw).clamp(0.0, 1.0);
+    let v0 = ((visible.top() - draw_rect.top()) / dh).clamp(0.0, 1.0);
+    let u1 = ((visible.right() - draw_rect.left()) / dw).clamp(0.0, 1.0);
+    let v1 = ((visible.bottom() - draw_rect.top()) / dh).clamp(0.0, 1.0);
+    Some((visible, [u0, v0, u1, v1]))
+}
+
+/// Returns `true` when `draw_rect` renders the remote desktop at 1:1 physical pixel parity
+/// (where `FilterMode::Nearest` avoids fractional-pixel `ClearType` softening).
+#[must_use]
+pub fn is_pixel_exact_match(
+    draw_rect: Rect,
+    pixels_per_point: f32,
+    remote_size: (u16, u16),
+) -> bool {
+    let ppp = pixels_per_point.max(0.5);
+    let phys_w = draw_rect.width() * ppp;
+    let phys_h = draw_rect.height() * ppp;
+    (phys_w - f32::from(remote_size.0)).abs() <= 1.0
+        && (phys_h - f32::from(remote_size.1)).abs() <= 1.0
+}
+
 /// Maps a physical window pointer coordinate into remote desktop pixel coordinates if the
 /// pointer lies within `draw_rect_logical`.
+#[cfg(test)]
 pub fn window_pos_to_remote(
     phys_pos: PhysicalPosition<f64>,
+    draw_rect_logical: Rect,
+    pixels_per_point: f32,
+    remote_size: (u16, u16),
+) -> Option<MousePosition> {
+    window_pos_to_remote_clipped(
+        phys_pos,
+        draw_rect_logical,
+        draw_rect_logical,
+        pixels_per_point,
+        remote_size,
+    )
+}
+
+/// Maps a physical pointer coordinate into remote pixels only when inside `visible_clip_logical`,
+/// projecting against the full (potentially scrolled) `draw_rect_logical`.
+pub fn window_pos_to_remote_clipped(
+    phys_pos: PhysicalPosition<f64>,
+    visible_clip_logical: Rect,
     draw_rect_logical: Rect,
     pixels_per_point: f32,
     remote_size: (u16, u16),
@@ -245,6 +298,14 @@ pub fn window_pos_to_remote(
     let ppp = f64::from(pixels_per_point.max(0.5));
     let lx = phys_pos.x / ppp;
     let ly = phys_pos.y / ppp;
+
+    if lx < f64::from(visible_clip_logical.left())
+        || lx > f64::from(visible_clip_logical.right())
+        || ly < f64::from(visible_clip_logical.top())
+        || ly > f64::from(visible_clip_logical.bottom())
+    {
+        return None;
+    }
 
     let min_x = f64::from(draw_rect_logical.left());
     let min_y = f64::from(draw_rect_logical.top());
@@ -509,5 +570,44 @@ mod tests {
         tracker.clear();
         let eff3 = tracker.effective(ModifiersState::empty());
         assert!(!eff3.ctrl && !eff3.alt && !eff3.shift);
+    }
+
+    #[test]
+    fn visible_blit_uv_and_clipped_pointer_handle_scrolled_one_to_one() {
+        let clip = Rect::from_min_size(Pos2::new(260.0, 80.0), Vec2::new(800.0, 600.0));
+        // Scrolled right by 200px and down by 100px inside a 1600x1200 remote surface.
+        let draw = Rect::from_min_size(Pos2::new(60.0, -20.0), Vec2::new(1600.0, 1200.0));
+        let (vis, uv) = compute_visible_blit_and_uv(clip, draw).expect("visible intersection");
+        assert_eq!(vis, clip);
+        assert!((uv[0] - 200.0 / 1600.0).abs() < 1e-4);
+        assert!((uv[1] - 100.0 / 1200.0).abs() < 1e-4);
+        assert!((uv[2] - 1000.0 / 1600.0).abs() < 1e-4);
+        assert!((uv[3] - 700.0 / 1200.0).abs() < 1e-4);
+
+        // Pointer over sidebar (x=100, inside draw but outside clip) must return None!
+        assert!(
+            window_pos_to_remote_clipped(
+                PhysicalPosition::new(100.0, 200.0),
+                clip,
+                draw,
+                1.0,
+                (1600, 1200),
+            )
+            .is_none()
+        );
+
+        // Pointer at top-left of visible clip (260, 80) maps to scrolled remote pixel (200, 100).
+        let mapped = window_pos_to_remote_clipped(
+            PhysicalPosition::new(260.0, 80.0),
+            clip,
+            draw,
+            1.0,
+            (1600, 1200),
+        )
+        .unwrap();
+        assert_eq!((mapped.x, mapped.y), (200, 100));
+
+        assert!(is_pixel_exact_match(draw, 1.0, (1600, 1200)));
+        assert!(!is_pixel_exact_match(draw, 1.5, (1600, 1200)));
     }
 }

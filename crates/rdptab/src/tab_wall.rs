@@ -1,18 +1,24 @@
 //! Polished live GPU **Tab Wall** overview grid.
 //!
 //! Samples every open tab's existing `Bgra8Unorm` GPU texture directly via
-//! [`DesktopBlitCallback`] with zero texture copies, adding status badges,
-//! Reconnect / Close actions, and smooth keyboard + mouse navigation.
+//! [`DesktopBlitCallback`] with zero texture copies, preserving each remote
+//! desktop's exact aspect ratio (never stretching mixed or non-16:9 RDP windows),
+//! with Obsidian/Slate theming, status badges, Reconnect / Close actions, and
+//! keyboard + mouse navigation.
 
 use egui::{Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rdptab_core::{TabId, TabModel, TabStatus, TransportKind};
 use rdptab_gpu::DesktopBlitCallback;
+
+use crate::ui_theme::{UiPalette, tab_close_button};
 
 /// Metadata required to render one Tab Wall preview card.
 #[derive(Debug, Clone)]
 pub struct TabWallTileMeta {
     /// Tab state model.
     pub tab: TabModel,
+    /// Current remote framebuffer dimensions `(width, height)` in pixels.
+    pub remote_size: (u16, u16),
     /// Whether this tab already has a GPU framebuffer texture allocated.
     pub has_gpu_frame: bool,
     /// Whether this tab is backed by a real live `IronRDP` session (vs synthetic demo).
@@ -124,12 +130,61 @@ pub struct TabWallActions {
     pub exit_wall: bool,
 }
 
+/// Computes an aspect-ratio-preserving destination rectangle centered inside `container`
+/// for a remote framebuffer of `(remote_w, remote_h)` pixels.
+#[must_use]
+pub fn fit_aspect_rect(container: Rect, remote_size: (u16, u16)) -> Rect {
+    let rw = f32::from(remote_size.0);
+    let rh = f32::from(remote_size.1);
+    let cw = container.width();
+    let ch = container.height();
+    if rw <= 0.0 || rh <= 0.0 || cw <= 0.0 || ch <= 0.0 {
+        return container;
+    }
+    let scale = (cw / rw).min(ch / rh);
+    let draw_w = (rw * scale).max(1.0).min(cw);
+    let draw_h = (rh * scale).max(1.0).min(ch);
+    let left = container.left() + (cw - draw_w) * 0.5;
+    let top = container.top() + (ch - draw_h) * 0.5;
+    Rect::from_min_size(Pos2::new(left, top), Vec2::new(draw_w, draw_h))
+}
+
+/// Chooses the grid tile aspect ratio (`width / height`) that best matches the
+/// current open RDP sessions (median aspect ratio of live frames, falling back
+/// to the active RDP viewport aspect ratio, clamped to a balanced range).
+#[must_use]
+pub fn preferred_grid_aspect(tiles: &[TabWallTileMeta], viewport_aspect: Option<f32>) -> f32 {
+    let mut aspects: Vec<f32> = tiles
+        .iter()
+        .filter_map(|t| {
+            let (w, h) = match t.tab.status {
+                TabStatus::Live { width, height, .. } if width > 0 && height > 0 => (width, height),
+                _ if t.remote_size.0 > 0 && t.remote_size.1 > 0 => t.remote_size,
+                _ => return None,
+            };
+            Some(f32::from(w) / f32::from(h))
+        })
+        .collect();
+
+    let raw = if aspects.is_empty() {
+        viewport_aspect.unwrap_or(16.0 / 9.0)
+    } else {
+        aspects.sort_by(f32::total_cmp);
+        aspects[aspects.len() / 2]
+    };
+
+    raw.clamp(0.85, 2.6)
+}
+
 /// Renders the responsive live GPU Tab Wall grid and processes keyboard navigation.
+#[allow(clippy::too_many_arguments)]
 pub fn render_tab_wall(
     ui: &mut egui::Ui,
     tiles: &[TabWallTileMeta],
     wall_state: &mut TabWallState,
     allow_keyboard_nav: bool,
+    viewport_aspect: Option<f32>,
+    palette: UiPalette,
     actions: &mut TabWallActions,
 ) {
     wall_state.clamp(tiles.len());
@@ -138,7 +193,7 @@ pub fn render_tab_wall(
         handle_tab_wall_keyboard(ui, tiles, wall_state, actions);
     }
 
-    render_tab_wall_header(ui, tiles.len(), actions);
+    render_tab_wall_header(ui, tiles.len(), palette, actions);
 
     let avail = ui.available_size();
     let pad = 14.0;
@@ -150,7 +205,9 @@ pub fn render_tab_wall(
     let cols_f32 = f32::from(u16::try_from(cols).unwrap_or(1));
     let card_inner_pad = 16.0;
     let tile_w = ((avail.x - pad * (cols_f32 + 1.0)) / cols_f32 - card_inner_pad).max(220.0);
-    let tile_h = (tile_w * 9.0 / 16.0).clamp(135.0, 300.0);
+    let grid_aspect = preferred_grid_aspect(tiles, viewport_aspect);
+    let max_tile_h = (avail.y - 120.0).clamp(180.0, 420.0);
+    let tile_h = (tile_w / grid_aspect).clamp(140.0, max_tile_h);
 
     egui::ScrollArea::vertical()
         .id_salt("tab_wall_scroll")
@@ -170,6 +227,7 @@ pub fn render_tab_wall(
                                     tile_w,
                                     tile_h,
                                     is_selected,
+                                    palette,
                                     actions,
                                 );
                                 if hovered {
@@ -219,9 +277,15 @@ fn handle_tab_wall_keyboard(
     }
 }
 
-fn render_tab_wall_header(ui: &mut egui::Ui, count: usize, actions: &mut TabWallActions) {
+fn render_tab_wall_header(
+    ui: &mut egui::Ui,
+    count: usize,
+    palette: UiPalette,
+    actions: &mut TabWallActions,
+) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(20, 24, 32))
+        .fill(palette.chrome_bg)
+        .stroke(Stroke::new(1.0, palette.border_subtle))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -229,26 +293,28 @@ fn render_tab_wall_header(ui: &mut egui::Ui, count: usize, actions: &mut TabWall
                     RichText::new("Tab Wall")
                         .size(17.0)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(palette.text_primary),
                 );
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(30, 58, 138))
+                    .fill(palette.accent_soft_bg)
+                    .stroke(Stroke::new(1.0, palette.border_subtle))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(8, 2))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!("{count} open"))
                                 .small()
-                                .color(Color32::WHITE),
+                                .strong()
+                                .color(palette.accent_glow),
                         );
                     });
                 ui.separator();
                 ui.label(
                     RichText::new(
-                        "Arrow keys + Enter to focus · Hover a tile for Reconnect / Close · Esc to exit",
+                        "True RDP aspect ratio · Arrow keys + Enter to focus · Esc to exit",
                     )
                     .small()
-                    .weak(),
+                    .color(palette.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Exit Tab Wall").clicked() {
@@ -265,26 +331,28 @@ fn render_tab_wall_header(ui: &mut egui::Ui, count: usize, actions: &mut TabWall
         });
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_tab_wall_card(
     ui: &mut egui::Ui,
     tile: &TabWallTileMeta,
     tile_w: f32,
     tile_h: f32,
     is_selected: bool,
+    palette: UiPalette,
     actions: &mut TabWallActions,
 ) -> bool {
     let border_stroke = if is_selected {
-        Stroke::new(2.0, Color32::from_rgb(59, 130, 246))
+        Stroke::new(2.0, palette.accent_glow)
     } else if tile.is_active {
-        Stroke::new(1.5, Color32::from_rgb(52, 211, 153))
+        Stroke::new(1.5, palette.success)
     } else {
-        Stroke::new(1.0, Color32::from_gray(58))
+        Stroke::new(1.0, palette.border_subtle)
     };
 
     let card_fill = if is_selected {
-        Color32::from_rgb(26, 33, 46)
+        palette.card_hover_bg
     } else {
-        Color32::from_rgb(22, 26, 34)
+        palette.card_bg
     };
 
     let card = egui::Frame::new()
@@ -295,18 +363,37 @@ fn render_tab_wall_card(
         .show(ui, |ui| {
             ui.set_width(tile_w);
             ui.vertical(|ui| {
-                // Live GPU thumbnail or status placeholder
+                // Live GPU thumbnail framed cleanly at its exact RDP desktop aspect ratio.
                 let (rect, preview_resp) =
                     ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
-                if tile.has_gpu_frame {
-                    ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-                        rect,
-                        DesktopBlitCallback {
-                            tab_id: tile.tab.id.0,
-                        },
-                    ));
+                let matte_bg = if palette.is_dark {
+                    Color32::from_rgb(7, 10, 16)
                 } else {
-                    paint_non_live_placeholder(ui.painter(), rect, tile);
+                    Color32::from_rgb(226, 232, 240)
+                };
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(6), matte_bg);
+
+                if tile.has_gpu_frame {
+                    let frame_size = match tile.tab.status {
+                        TabStatus::Live { width, height, .. } if width > 0 && height > 0 => {
+                            (width, height)
+                        }
+                        _ => tile.remote_size,
+                    };
+                    let blit_rect = fit_aspect_rect(rect, frame_size);
+                    ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                        blit_rect,
+                        DesktopBlitCallback::full(tile.tab.id.0, false),
+                    ));
+                    ui.painter().rect_stroke(
+                        blit_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0, palette.border_subtle),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    paint_non_live_placeholder(ui.painter(), rect, tile, palette);
                 }
                 paint_preview_overlay_badges(ui.painter(), rect, tile);
 
@@ -327,7 +414,7 @@ fn render_tab_wall_card(
                             egui::Label::new(
                                 RichText::new(&tile.tab.host.name)
                                     .strong()
-                                    .color(Color32::WHITE),
+                                    .color(palette.text_primary),
                             )
                             .sense(Sense::click()),
                         )
@@ -336,10 +423,17 @@ fn render_tab_wall_card(
                         actions.activate_tab = Some(tile.tab.id);
                     }
 
-                    ui.label(RichText::new(tile.tab.host.endpoint()).small().weak());
+                    ui.label(
+                        RichText::new(tile.tab.host.endpoint())
+                            .small()
+                            .color(palette.text_muted),
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                        if tab_close_button(ui, false, palette)
+                            .on_hover_text("Close tab")
+                            .clicked()
+                        {
                             actions.close_tab = Some(tile.tab.id);
                         }
                         let can_reconnect = tile.is_live_session
@@ -363,19 +457,29 @@ fn render_tab_wall_card(
     card.response.hovered()
 }
 
-fn paint_non_live_placeholder(painter: &egui::Painter, rect: Rect, tile: &TabWallTileMeta) {
-    painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(13, 17, 23));
+fn paint_non_live_placeholder(
+    painter: &egui::Painter,
+    rect: Rect,
+    tile: &TabWallTileMeta,
+    palette: UiPalette,
+) {
+    let bg = if palette.is_dark {
+        Color32::from_rgb(13, 17, 23)
+    } else {
+        Color32::from_rgb(241, 245, 249)
+    };
+    painter.rect_filled(rect, CornerRadius::same(6), bg);
     let (accent, label) = match &tile.tab.status {
-        TabStatus::AwaitingCredentials => (Color32::from_rgb(251, 191, 36), "Awaiting Sign-In"),
-        TabStatus::AwaitingTlsTrust => (Color32::from_rgb(251, 191, 36), "Verify TLS Certificate"),
+        TabStatus::AwaitingCredentials => (palette.warning, "Awaiting Sign-In"),
+        TabStatus::AwaitingTlsTrust => (palette.warning, "Verify TLS Certificate"),
         TabStatus::Connecting => (
-            Color32::from_rgb(147, 197, 253),
+            palette.accent_glow,
             tile.status_note.as_deref().unwrap_or("Connecting…"),
         ),
-        TabStatus::Reconnecting { .. } => (Color32::from_rgb(251, 191, 36), "Reconnecting…"),
-        TabStatus::Disconnected { reason } => (Color32::from_gray(160), reason.as_str()),
-        TabStatus::Failed { error } => (Color32::from_rgb(248, 113, 113), error.as_str()),
-        TabStatus::Live { .. } => (Color32::from_rgb(147, 197, 253), "Awaiting first frame…"),
+        TabStatus::Reconnecting { .. } => (palette.warning, "Reconnecting…"),
+        TabStatus::Disconnected { reason } => (palette.text_muted, reason.as_str()),
+        TabStatus::Failed { error } => (palette.danger, error.as_str()),
+        TabStatus::Live { .. } => (palette.accent_glow, "Awaiting first frame…"),
     };
     let clipped = painter.with_clip_rect(rect.shrink(10.0));
     let wrap_w = (rect.width() - 28.0).max(80.0);
@@ -485,6 +589,23 @@ fn status_badge_style(status: &TabStatus) -> (Color32, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_aspect_rect_preserves_ultrawide_and_four_by_three_ratios() {
+        let container = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(320.0, 180.0));
+
+        // 4:3 inside 16:9 -> pillarboxed horizontally, full height 180 -> width 240 centered at x=40.
+        let r_4_3 = fit_aspect_rect(container, (1024, 768));
+        assert!((r_4_3.width() - 240.0).abs() < 0.5);
+        assert!((r_4_3.height() - 180.0).abs() < 0.5);
+        assert!((r_4_3.left() - 40.0).abs() < 0.5);
+
+        // 21:9 (2520x1080) inside 16:9 -> letterboxed vertically, full width 320.
+        let r_uw = fit_aspect_rect(container, (2520, 1080));
+        assert!((r_uw.width() - 320.0).abs() < 0.5);
+        assert!(r_uw.height() < 145.0);
+        assert!(r_uw.top() > 15.0);
+    }
 
     #[test]
     fn grid_navigation_wraps_horizontally_and_moves_vertically() {

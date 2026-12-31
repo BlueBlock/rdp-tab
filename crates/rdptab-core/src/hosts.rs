@@ -69,6 +69,34 @@ pub enum TransportKind {
     },
 }
 
+/// Metadata for a named reusable credential stored in `hosts.toml`.
+///
+/// The password itself is never written to `hosts.toml` — it lives exclusively in the
+/// native OS credential store (`CredMan` / Keychain / Secret Service) keyed by
+/// `cred/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialEntry {
+    /// Stable unique slug identifier within `hosts.toml` (e.g. `"homelab-admin"`).
+    pub id: String,
+    /// Human-friendly display name shown in the sidebar and host pickers.
+    pub name: String,
+    /// Account username (for example, `"Administrator"` or `"user@domain"`).
+    pub username: String,
+    /// Optional Windows domain / workgroup name.
+    #[serde(default)]
+    pub domain: Option<String>,
+}
+
+impl CredentialEntry {
+    /// Formats `DOMAIN\username` when a domain is present, otherwise `username`.
+    pub fn account_display(&self) -> String {
+        match self.domain.as_deref().filter(|d| !d.trim().is_empty()) {
+            Some(dom) => format!("{}\\{}", dom.trim(), self.username.trim()),
+            None => self.username.trim().to_owned(),
+        }
+    }
+}
+
 /// A single saved Windows/RDP host entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostEntry {
@@ -90,6 +118,9 @@ pub struct HostEntry {
     /// Optional domain / workgroup name.
     #[serde(default)]
     pub domain: Option<String>,
+    /// Optional ID of a named reusable [`CredentialEntry`] in [`HostLibrary::credentials`].
+    #[serde(default)]
+    pub credential_id: Option<String>,
     /// Optional RD Gateway (`MS-TSGU`) hostname.
     #[serde(default)]
     pub gateway: Option<String>,
@@ -136,6 +167,7 @@ impl HostEntry {
             port,
             username,
             domain: None,
+            credential_id: None,
             gateway: None,
             auth: AuthMode::default(),
             scale_mode: ScaleMode::default(),
@@ -166,6 +198,9 @@ pub struct HostLibrary {
     /// Directories scanned read-only for existing `.rdp` files.
     #[serde(default)]
     pub rdp_watch_dirs: Vec<PathBuf>,
+    /// Named reusable credentials (metadata only; secrets stay in the OS credential store).
+    #[serde(default)]
+    pub credentials: Vec<CredentialEntry>,
     /// Saved host entries.
     #[serde(default)]
     pub hosts: Vec<HostEntry>,
@@ -176,6 +211,7 @@ impl Default for HostLibrary {
         Self {
             schema_version: default_schema_version(),
             rdp_watch_dirs: Vec::new(),
+            credentials: Vec::new(),
             hosts: Vec::new(),
         }
     }
@@ -346,6 +382,10 @@ impl HostLibrary {
             .domain
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let credential_id = entry
+            .credential_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let gateway = entry
             .gateway
             .map(|s| s.trim().to_owned())
@@ -372,6 +412,7 @@ impl HostLibrary {
             port: entry.port,
             username,
             domain,
+            credential_id,
             gateway,
             auth: entry.auth,
             scale_mode: entry.scale_mode,
@@ -390,6 +431,137 @@ impl HostLibrary {
         id
     }
 
+    /// Generates a unique slug identifier for a named [`CredentialEntry`].
+    pub fn next_unique_credential_id(&self, hint: &str) -> String {
+        let mut slug = String::new();
+        let mut last_dash = false;
+        for ch in hint.trim().chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                last_dash = false;
+            } else if !last_dash && !slug.is_empty() {
+                slug.push('-');
+                last_dash = true;
+            }
+        }
+        let base = slug.trim_matches('-');
+        let base = if base.is_empty() { "cred" } else { base };
+        if !self
+            .credentials
+            .iter()
+            .any(|c| c.id.eq_ignore_ascii_case(base))
+        {
+            return base.to_owned();
+        }
+        for n in 2u32.. {
+            let candidate = format!("{base}-{n}");
+            if !self
+                .credentials
+                .iter()
+                .any(|c| c.id.eq_ignore_ascii_case(&candidate))
+            {
+                return candidate;
+            }
+        }
+        unreachable!("u32 sequence exhausted")
+    }
+
+    /// Inserts a new reusable credential or updates an existing one matching `entry.id`.
+    /// Returns the final persisted credential ID.
+    pub fn upsert_credential(&mut self, entry: CredentialEntry) -> String {
+        let username = entry.username.trim().to_owned();
+        let domain = entry
+            .domain
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut name = entry.name.trim().to_owned();
+        if name.is_empty() {
+            name = match domain.as_deref() {
+                Some(dom) => format!("{dom}\\{username}"),
+                None => username.clone(),
+            };
+        }
+
+        let trimmed_id = entry.id.trim().to_owned();
+        let id = if trimmed_id.is_empty() {
+            self.next_unique_credential_id(&name)
+        } else {
+            trimmed_id
+        };
+
+        let normalized = CredentialEntry {
+            id: id.clone(),
+            name,
+            username,
+            domain,
+        };
+        if let Some(existing) = self.credentials.iter_mut().find(|c| c.id == id) {
+            *existing = normalized;
+        } else {
+            self.credentials.push(normalized);
+        }
+        id
+    }
+
+    /// Removes the reusable credential with `id` and unlinks it from any saved hosts
+    /// referencing it so no dangling `credential_id` values remain.
+    pub fn remove_credential(&mut self, id: &str) -> Option<CredentialEntry> {
+        let idx = self.credentials.iter().position(|c| c.id == id)?;
+        let removed = self.credentials.remove(idx);
+        for host in &mut self.hosts {
+            if host.credential_id.as_deref() == Some(id) {
+                host.credential_id = None;
+            }
+        }
+        Some(removed)
+    }
+
+    /// Looks up a reusable credential by its stable `id`.
+    pub fn credential_by_id(&self, id: &str) -> Option<&CredentialEntry> {
+        self.credentials.iter().find(|c| c.id == id)
+    }
+
+    /// Returns the number of saved hosts currently linked to credential `id`.
+    pub fn hosts_using_credential(&self, id: &str) -> usize {
+        self.hosts
+            .iter()
+            .filter(|h| h.credential_id.as_deref() == Some(id))
+            .count()
+    }
+
+    /// Returns saved credentials matching the optional search query, sorted by name.
+    pub fn search_credentials(&self, query: &str) -> Vec<&CredentialEntry> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut matched: Vec<&CredentialEntry> = self
+            .credentials
+            .iter()
+            .filter(|c| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let haystack = format!(
+                    "{} {} {} {}",
+                    c.name.to_ascii_lowercase(),
+                    c.username.to_ascii_lowercase(),
+                    c.domain.as_deref().unwrap_or_default().to_ascii_lowercase(),
+                    c.account_display().to_ascii_lowercase(),
+                );
+                tokens.iter().all(|tok| haystack.contains(tok))
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        matched
+    }
+
     /// Removes the host with the matching `id`, returning it if found.
     pub fn remove_host(&mut self, id: &str) -> Option<HostEntry> {
         let idx = self.hosts.iter().position(|h| h.id == id)?;
@@ -399,6 +571,56 @@ impl HostLibrary {
     /// Looks up a saved host by its stable `id`.
     pub fn host_by_id(&self, id: &str) -> Option<&HostEntry> {
         self.hosts.iter().find(|h| h.id == id)
+    }
+
+    /// Returns all saved hosts in `folder_path` or any nested subfolder (sorted by folder, then name).
+    pub fn hosts_in_folder(&self, folder_path: &str) -> Vec<HostEntry> {
+        let norm = normalize_folder_path(folder_path);
+        let prefix = if norm.is_empty() {
+            String::new()
+        } else {
+            format!("{norm}/")
+        };
+        let mut matched: Vec<HostEntry> = self
+            .hosts
+            .iter()
+            .filter(|h| {
+                let hf = normalize_folder_path(&h.folder);
+                if norm.is_empty() {
+                    hf.is_empty()
+                } else {
+                    hf.eq_ignore_ascii_case(&norm)
+                        || hf
+                            .to_ascii_lowercase()
+                            .starts_with(&prefix.to_ascii_lowercase())
+                }
+            })
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| {
+            a.folder
+                .to_ascii_lowercase()
+                .cmp(&b.folder.to_ascii_lowercase())
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+        });
+        matched
+    }
+
+    /// Moves saved host `host_id` into normalized `folder` (empty string for root),
+    /// returning `true` if the host existed and its folder changed.
+    pub fn move_host_to_folder(&mut self, host_id: &str, folder: &str) -> bool {
+        let norm = normalize_folder_path(folder);
+        if let Some(host) = self.hosts.iter_mut().find(|h| h.id == host_id)
+            && host.folder != norm
+        {
+            host.folder = norm;
+            return true;
+        }
+        false
     }
 
     /// Registers a read-only `.rdp` watch directory if not already present.
@@ -688,6 +910,7 @@ mod tests {
             port: 3389,
             username: Some("builder".to_owned()),
             domain: None,
+            credential_id: None,
             gateway: None,
             auth: AuthMode::SspiSso,
             scale_mode: ScaleMode::FitResize,
@@ -732,6 +955,7 @@ mod tests {
             port: 3389,
             username: Some("ops".to_owned()),
             domain: Some("CORP".to_owned()),
+            credential_id: None,
             gateway: Some("gw.example.invalid".to_owned()),
             auth: AuthMode::SspiSso,
             scale_mode: ScaleMode::FitResize,
@@ -749,6 +973,7 @@ mod tests {
             port: 3390,
             username: None,
             domain: None,
+            credential_id: None,
             gateway: None,
             auth: AuthMode::OsCredentialStore,
             scale_mode: ScaleMode::SmartScale,
@@ -795,5 +1020,53 @@ mod tests {
         assert_eq!(reloaded2.rdp_watch_dirs.len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reusable_credentials_round_trip_count_and_unlink_on_delete() {
+        let mut lib = HostLibrary::default();
+        let cred_id = lib.upsert_credential(CredentialEntry {
+            id: String::new(),
+            name: "Homelab Admin".to_owned(),
+            username: "admin".to_owned(),
+            domain: Some("LAB".to_owned()),
+        });
+        assert_eq!(cred_id, "homelab-admin");
+        assert_eq!(
+            lib.credential_by_id(&cred_id).unwrap().account_display(),
+            "LAB\\admin"
+        );
+
+        let host_id = lib.upsert_host(HostEntry {
+            id: String::new(),
+            name: "Node-01".to_owned(),
+            folder: String::new(),
+            address: "192.0.2.50".to_owned(),
+            port: 3389,
+            username: None,
+            domain: None,
+            credential_id: Some(cred_id.clone()),
+            gateway: None,
+            auth: AuthMode::SspiSso,
+            scale_mode: ScaleMode::FitResize,
+            transport: TransportKind::Standard,
+            clipboard: true,
+            audio: true,
+            shared_folders: vec![],
+            tags: vec![],
+        });
+        assert_eq!(lib.hosts_using_credential(&cred_id), 1);
+        assert_eq!(lib.search_credentials("lab").len(), 1);
+
+        // Round-trip TOML and confirm zero password fields exist.
+        let toml_text = lib.to_toml_string().unwrap();
+        assert!(!toml_text.contains("password"));
+        let decoded = HostLibrary::from_toml_str(&toml_text).unwrap();
+        assert_eq!(decoded, lib);
+
+        // Deleting a credential unlinks all referencing hosts cleanly.
+        assert!(lib.remove_credential(&cred_id).is_some());
+        assert_eq!(lib.hosts_using_credential(&cred_id), 0);
+        assert_eq!(lib.host_by_id(&host_id).unwrap().credential_id, None);
     }
 }

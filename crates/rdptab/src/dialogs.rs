@@ -5,16 +5,19 @@
 //! when submitted, cancelled, or dropped.
 
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use rdptab_core::{HostEntry, TabId};
+use rdptab_core::{CredentialEntry, HostEntry, TabId};
 use rdptab_engine::{SessionCredentials, TlsCertPrompt, TlsPromptResponder, TlsTrustDecision};
 use zeroize::Zeroizing;
 
 /// OS credential store display & persistence capabilities shown inside [`AuthDialogState`].
+#[allow(clippy::struct_excessive_bools)]
 struct OsStoreUiState {
     supported: bool,
     label: String,
     has_saved: bool,
     remember: bool,
+    save_as_reusable: bool,
+    reusable_name: String,
 }
 
 /// Submitted credentials returned by [`AuthDialogOutcome::Submit`].
@@ -27,6 +30,10 @@ pub struct AuthSubmission {
     pub credentials: SessionCredentials,
     /// Whether the user opted to persist credentials in the native OS store.
     pub remember: bool,
+    /// Optional name when saving this manual sign-in as a new reusable credential in the sidebar.
+    pub save_as_reusable_name: Option<String>,
+    /// Whether to link a newly saved reusable credential to `host` in `hosts.toml`.
+    pub link_to_host: bool,
 }
 
 /// Interactive authentication dialog state for a pending or failed tab connection.
@@ -42,6 +49,14 @@ pub struct AuthDialogState {
     /// Ephemeral masked password input buffer (zeroized on drop).
     pub password: Zeroizing<String>,
     os_store: OsStoreUiState,
+    /// Saved reusable credentials available from the sidebar library.
+    saved_credentials: Vec<CredentialEntry>,
+    /// Currently selected reusable credential ID (when not entering manually).
+    selected_credential_id: Option<String>,
+    /// Whether `host` exists in `hosts.toml` and can be linked to a reusable credential.
+    can_link_to_host: bool,
+    /// Whether to persist `host.credential_id` when using or creating a reusable credential.
+    link_to_host: bool,
     /// Optional authentication error banner from a previous attempt.
     pub error_banner: Option<String>,
     focus_requested: bool,
@@ -49,8 +64,19 @@ pub struct AuthDialogState {
 
 /// Action emitted by [`AuthDialogState::show`].
 pub enum AuthDialogOutcome {
-    /// User submitted credentials to initiate/retry the live RDP session.
+    /// User submitted manual credentials to initiate/retry the live RDP session.
     Submit(Box<AuthSubmission>),
+    /// User selected an existing reusable credential from the sidebar credential library.
+    UseSavedCredential {
+        /// Tab initiating or retrying the session.
+        tab_id: TabId,
+        /// Target host configuration.
+        host: Box<HostEntry>,
+        /// Selected reusable credential ID.
+        credential_id: String,
+        /// Whether to link this reusable credential to `host` in `hosts.toml`.
+        link_to_host: bool,
+    },
     /// User requested removing stored credentials from the OS store for this endpoint.
     ForgetSaved { endpoint: String },
     /// User cancelled authentication.
@@ -67,14 +93,23 @@ impl AuthDialogState {
         os_store_supported: bool,
         os_store_label: String,
         has_saved_credential: bool,
+        saved_credentials: Vec<CredentialEntry>,
+        can_link_to_host: bool,
         error_banner: Option<String>,
     ) -> Self {
-        let username = host
-            .username
-            .clone()
+        let linked_cred = host
+            .credential_id
+            .as_deref()
+            .and_then(|id| saved_credentials.iter().find(|c| c.id == id));
+        let username = linked_cred
+            .map(|c| c.username.clone())
+            .or_else(|| host.username.clone())
             .or(default_username)
             .unwrap_or_default();
-        let domain = host.domain.clone().unwrap_or_default();
+        let domain = linked_cred
+            .and_then(|c| c.domain.clone())
+            .or_else(|| host.domain.clone())
+            .unwrap_or_default();
         Self {
             tab_id,
             host,
@@ -86,7 +121,13 @@ impl AuthDialogState {
                 label: os_store_label,
                 has_saved: has_saved_credential,
                 remember: os_store_supported && has_saved_credential,
+                save_as_reusable: false,
+                reusable_name: String::new(),
             },
+            saved_credentials,
+            selected_credential_id: None,
+            can_link_to_host,
+            link_to_host: can_link_to_host,
             error_banner,
             focus_requested: false,
         }
@@ -141,8 +182,76 @@ impl AuthDialogState {
         }
     }
 
+    fn render_saved_credential_picker(&mut self, ui: &mut egui::Ui) -> Option<bool> {
+        if !self.saved_credentials.is_empty() {
+            let selected_label = match self.selected_credential_id.as_deref() {
+                Some(id) => self
+                    .saved_credentials
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map_or_else(
+                        || "Enter manually".to_owned(),
+                        |c| format!("{} ({})", c.name, c.account_display()),
+                    ),
+                None => "Enter manually".to_owned(),
+            };
+            ui.horizontal(|ui| {
+                ui.label("Saved Cred:");
+                egui::ComboBox::from_id_salt("auth_dialog_saved_cred")
+                    .width(290.0)
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.selected_credential_id,
+                            None,
+                            "Enter manually",
+                        );
+                        for cred in &self.saved_credentials {
+                            let label = format!("{} ({})", cred.name, cred.account_display());
+                            ui.selectable_value(
+                                &mut self.selected_credential_id,
+                                Some(cred.id.clone()),
+                                label,
+                            );
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+        }
+
+        let selected_id = self.selected_credential_id.as_deref()?;
+        let cred = self
+            .saved_credentials
+            .iter()
+            .find(|c| c.id == selected_id)?;
+        ui.label(
+            RichText::new(format!(
+                "Sign in as {} using saved credential '{}'.",
+                cred.account_display(),
+                cred.name
+            ))
+            .small()
+            .color(Color32::from_rgb(147, 197, 253)),
+        );
+        if self.can_link_to_host {
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.link_to_host,
+                format!(
+                    "Assign '{}' to '{}' for 1-click reconnects",
+                    cred.name, self.host.name
+                ),
+            );
+        }
+        Some(ui.input(|i| i.key_pressed(egui::Key::Enter)))
+    }
+
     fn render_fields(&mut self, ui: &mut egui::Ui) -> bool {
+        if let Some(submit_via_enter) = self.render_saved_credential_picker(ui) {
+            return submit_via_enter;
+        }
         let mut submit_via_enter = false;
+
         egui::Grid::new("auth_dialog_grid")
             .num_columns(2)
             .spacing(Vec2::new(12.0, 8.0))
@@ -195,6 +304,31 @@ impl AuthDialogState {
                 &mut self.os_store.remember,
                 format!("Remember in {}", self.os_store.label),
             );
+            if self.os_store.remember {
+                ui.checkbox(
+                    &mut self.os_store.save_as_reusable,
+                    "Save as reusable credential in left sidebar",
+                );
+                if self.os_store.save_as_reusable {
+                    ui.horizontal(|ui| {
+                        ui.label("Cred Name:");
+                        let name_resp = ui.add_sized(
+                            Vec2::new(280.0, 22.0),
+                            egui::TextEdit::singleline(&mut self.os_store.reusable_name)
+                                .hint_text("e.g. Homelab Admin (defaults to account)"),
+                        );
+                        if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit_via_enter = true;
+                        }
+                    });
+                    if self.can_link_to_host {
+                        ui.checkbox(
+                            &mut self.link_to_host,
+                            format!("Assign to '{}' for 1-click reconnects", self.host.name),
+                        );
+                    }
+                }
+            }
         } else {
             ui.label(
                 RichText::new("Credentials stay in zeroized memory only (no plaintext files).")
@@ -216,11 +350,14 @@ impl AuthDialogState {
         ui.separator();
         ui.add_space(6.0);
 
-        let can_submit = !self.username.trim().is_empty() && !self.password.is_empty();
+        let using_saved_pick = self.selected_credential_id.is_some();
+        let can_submit =
+            using_saved_pick || (!self.username.trim().is_empty() && !self.password.is_empty());
         let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
 
         ui.horizontal(|ui| {
-            if self.os_store.has_saved
+            if !using_saved_pick
+                && self.os_store.has_saved
                 && ui
                     .button("Forget Saved")
                     .on_hover_text("Delete stored entry from OS credential store")
@@ -238,26 +375,43 @@ impl AuthDialogState {
                     .add_enabled(can_submit, egui::Button::new("Connect"))
                     .clicked();
                 if (connect_clicked || (submit_via_enter && can_submit)) && outcome.is_none() {
-                    let domain = {
-                        let trimmed = self.domain.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                    };
-                    let credentials = SessionCredentials {
-                        username: self.username.trim().to_owned(),
-                        domain,
-                        password: std::mem::replace(
-                            &mut self.password,
-                            Zeroizing::new(String::new()),
-                        ),
-                        gateway_username: None,
-                        gateway_password: None,
-                    };
-                    *outcome = Some(AuthDialogOutcome::Submit(Box::new(AuthSubmission {
-                        tab_id: self.tab_id,
-                        host: self.host.clone(),
-                        credentials,
-                        remember: self.os_store.remember && self.os_store.supported,
-                    })));
+                    if let Some(cred_id) = self.selected_credential_id.clone() {
+                        *outcome = Some(AuthDialogOutcome::UseSavedCredential {
+                            tab_id: self.tab_id,
+                            host: Box::new(self.host.clone()),
+                            credential_id: cred_id,
+                            link_to_host: self.can_link_to_host && self.link_to_host,
+                        });
+                    } else {
+                        let domain = {
+                            let trimmed = self.domain.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                        };
+                        let credentials = SessionCredentials {
+                            username: self.username.trim().to_owned(),
+                            domain,
+                            password: std::mem::replace(
+                                &mut self.password,
+                                Zeroizing::new(String::new()),
+                            ),
+                            gateway_username: None,
+                            gateway_password: None,
+                        };
+                        let remember = self.os_store.remember && self.os_store.supported;
+                        let save_as_reusable_name = if remember && self.os_store.save_as_reusable {
+                            Some(self.os_store.reusable_name.trim().to_owned())
+                        } else {
+                            None
+                        };
+                        *outcome = Some(AuthDialogOutcome::Submit(Box::new(AuthSubmission {
+                            tab_id: self.tab_id,
+                            host: self.host.clone(),
+                            credentials,
+                            remember,
+                            save_as_reusable_name,
+                            link_to_host: self.can_link_to_host && self.link_to_host,
+                        })));
+                    }
                 }
 
                 if (ui.button("Cancel").clicked() || escape_pressed) && outcome.is_none() {
