@@ -101,10 +101,8 @@ impl TrustStore {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("known_certs.toml");
-        let tmp_path = path.with_file_name(format!(
-            ".{file_name}.{}.{seq}.tmp",
-            std::process::id()
-        ));
+        let tmp_path =
+            path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
         let write_result = (|| -> std::io::Result<()> {
             let mut file = std::fs::File::create(&tmp_path)?;
@@ -126,10 +124,14 @@ impl TrustStore {
     }
 
     /// Evaluates a presented server certificate fingerprint against stored pins.
-    pub fn check(&self, endpoint: &str, presented_sha256: &str) -> Result<CertCheck, TrustStoreError> {
+    pub fn check(
+        &self,
+        endpoint: &str,
+        presented_sha256: &str,
+    ) -> Result<CertCheck, TrustStoreError> {
         let key = endpoint.trim().to_ascii_lowercase();
-        let actual = normalize_fingerprint(presented_sha256)
-            .ok_or(TrustStoreError::InvalidFingerprint)?;
+        let actual =
+            normalize_fingerprint(presented_sha256).ok_or(TrustStoreError::InvalidFingerprint)?;
         match self.pins.get(&key) {
             None => Ok(CertCheck::Unknown {
                 fingerprint: actual,
@@ -153,7 +155,8 @@ impl TrustStore {
         sha256: &str,
         subject: Option<String>,
     ) -> Result<(), TrustStoreError> {
-        let normalized = normalize_fingerprint(sha256).ok_or(TrustStoreError::InvalidFingerprint)?;
+        let normalized =
+            normalize_fingerprint(sha256).ok_or(TrustStoreError::InvalidFingerprint)?;
         self.pins.insert(
             endpoint.trim().to_ascii_lowercase(),
             CertPin {
@@ -221,7 +224,11 @@ mod tests {
         ));
 
         store
-            .pin("win-01.example.invalid:3389", fp1, Some("CN=win-01".to_owned()))
+            .pin(
+                "win-01.example.invalid:3389",
+                fp1,
+                Some("CN=win-01".to_owned()),
+            )
             .unwrap();
         assert_eq!(
             store.check("WIN-01.EXAMPLE.INVALID:3389", fp1).unwrap(),
@@ -263,7 +270,11 @@ mod tests {
         let mut store = TrustStore::default();
         let fp1 = "aa".repeat(32);
         store
-            .pin("srv-01.example.invalid:3389", &fp1, Some("CN=srv-01".to_owned()))
+            .pin(
+                "srv-01.example.invalid:3389",
+                &fp1,
+                Some("CN=srv-01".to_owned()),
+            )
             .unwrap();
         store.save_to_file_atomic(&path).unwrap();
 
@@ -273,7 +284,11 @@ mod tests {
         // Overwrite existing file atomically with updated pin.
         let fp2 = "bb".repeat(32);
         store
-            .pin("srv-01.example.invalid:3389", &fp2, Some("CN=srv-01-v2".to_owned()))
+            .pin(
+                "srv-01.example.invalid:3389",
+                &fp2,
+                Some("CN=srv-01-v2".to_owned()),
+            )
             .unwrap();
         store.save_to_file_atomic(&path).unwrap();
 

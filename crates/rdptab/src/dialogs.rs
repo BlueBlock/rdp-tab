@@ -161,8 +161,7 @@ impl AuthDialogState {
                 ui.label("Username:");
                 let user_resp = ui.add_sized(
                     Vec2::new(290.0, 24.0),
-                    egui::TextEdit::singleline(&mut self.username)
-                        .hint_text("user or user@domain"),
+                    egui::TextEdit::singleline(&mut self.username).hint_text("user or user@domain"),
                 );
                 if !self.focus_requested && self.username.trim().is_empty() {
                     user_resp.request_focus();

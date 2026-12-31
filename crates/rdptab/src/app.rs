@@ -37,7 +37,9 @@ use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-use winit::window::{Cursor, CursorIcon, CustomCursor, Fullscreen, Window, WindowAttributes, WindowId};
+use winit::window::{
+    Cursor, CursorIcon, CustomCursor, Fullscreen, Window, WindowAttributes, WindowId,
+};
 
 use crate::dialogs::{AuthDialogOutcome, AuthDialogState, TlsDialogState};
 use crate::fullscreen_bar::{
@@ -184,8 +186,11 @@ impl GpuState {
         };
         surface.configure(&device, &surface_config);
 
-        let mut egui_renderer =
-            EguiWgpuRenderer::new(&device, surface_format, egui_wgpu::RendererOptions::default());
+        let mut egui_renderer = EguiWgpuRenderer::new(
+            &device,
+            surface_format,
+            egui_wgpu::RendererOptions::default(),
+        );
         egui_renderer
             .callback_resources
             .insert(DesktopGpuResources::new(&device, surface_format));
@@ -362,8 +367,9 @@ impl RdpTabApp {
                 Err(err) => {
                     warn!(%err, path = %path.display(), "Failed to load hosts.toml; starting with empty library");
                     library_corrupt_backup_pending = path.exists();
-                    sidebar_state.library_error_banner =
-                        Some(format!("Could not parse hosts.toml (original will be backed up before saving): {err}"));
+                    sidebar_state.library_error_banner = Some(format!(
+                        "Could not parse hosts.toml (original will be backed up before saving): {err}"
+                    ));
                     HostLibrary::default()
                 }
             },
@@ -628,9 +634,13 @@ impl RdpTabApp {
 
         if let Some(avail) = self.active_avail_rect {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let w = (f64::from(avail.width()) * ppp).round().clamp(640.0, 8192.0) as u16;
+            let w = (f64::from(avail.width()) * ppp)
+                .round()
+                .clamp(640.0, 8192.0) as u16;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let h = (f64::from(avail.height()) * ppp).round().clamp(480.0, 8192.0) as u16;
+            let h = (f64::from(avail.height()) * ppp)
+                .round()
+                .clamp(480.0, 8192.0) as u16;
             return (w & !1, h, scale_pct);
         }
 
@@ -644,8 +654,8 @@ impl RdpTabApp {
             } else {
                 0
             };
-            let w = u16::try_from(sz.width.saturating_sub(sidebar_px).clamp(640, 8192))
-                .unwrap_or(1280);
+            let w =
+                u16::try_from(sz.width.saturating_sub(sidebar_px).clamp(640, 8192)).unwrap_or(1280);
             let h = u16::try_from(sz.height.saturating_sub(76).clamp(480, 8192)).unwrap_or(720);
             return (w & !1, h, scale_pct);
         }
@@ -763,9 +773,7 @@ impl RdpTabApp {
                 SavedCredStatus::None
             };
         }
-        if !force_prompt
-            && let Some(saved) = stored_cred
-        {
+        if !force_prompt && let Some(saved) = stored_cred {
             let username_matches = host
                 .username
                 .as_deref()
@@ -829,7 +837,12 @@ impl RdpTabApp {
             tab.via_gateway = host.gateway.is_some();
         }
 
-        match spawn_live_session(self.runtime.handle(), tab_id, connect, self.event_tx.clone()) {
+        match spawn_live_session(
+            self.runtime.handle(),
+            tab_id,
+            connect,
+            self.event_tx.clone(),
+        ) {
             Ok(handle) => {
                 let rt = self.tab_runtimes.entry(tab_id).or_default();
                 rt.handle = Some(handle);
@@ -1024,8 +1037,7 @@ impl RdpTabApp {
                         &update.pixels,
                     )
                 {
-                    self.unflushed_frame_uploads =
-                        self.unflushed_frame_uploads.saturating_add(1);
+                    self.unflushed_frame_uploads = self.unflushed_frame_uploads.saturating_add(1);
                 }
             }
             SessionEvent::Pointer { tab_id, pointer } => {
@@ -1160,14 +1172,11 @@ impl RdpTabApp {
                 error,
                 auth_error,
             } => {
-                let used_saved = self
-                    .tab_runtimes
-                    .get_mut(&tab_id)
-                    .is_some_and(|rt| {
-                        rt.handle = None;
-                        rt.pending_reconnect = None;
-                        rt.auth.saved_cred == SavedCredStatus::Used
-                    });
+                let used_saved = self.tab_runtimes.get_mut(&tab_id).is_some_and(|rt| {
+                    rt.handle = None;
+                    rt.pending_reconnect = None;
+                    rt.auth.saved_cred == SavedCredStatus::Used
+                });
                 let host_opt = self.workspace.tab(tab_id).map(|t| t.host.clone());
                 if let Some(tab) = self.workspace.tab_mut(tab_id) {
                     tab.status = TabStatus::Failed {
@@ -1312,9 +1321,14 @@ impl RdpTabApp {
         };
         let ppp = win.scale_factor().max(0.5);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let phys_w = (f64::from(avail.width()) * ppp).round().clamp(200.0, 8192.0) as u16 & !1;
+        let phys_w = (f64::from(avail.width()) * ppp)
+            .round()
+            .clamp(200.0, 8192.0) as u16
+            & !1;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let phys_h = (f64::from(avail.height()) * ppp).round().clamp(200.0, 8192.0) as u16;
+        let phys_h = (f64::from(avail.height()) * ppp)
+            .round()
+            .clamp(200.0, 8192.0) as u16;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let scale_pct = (ppp * 100.0).round().clamp(100.0, 500.0) as u32;
 
@@ -1807,9 +1821,7 @@ impl RdpTabApp {
         } else if let Some(root_vp) = viewport_output.get(&egui::ViewportId::ROOT) {
             if root_vp.repaint_delay.is_zero() {
                 window.request_redraw();
-            } else if let Some(egui_deadline) =
-                Instant::now().checked_add(root_vp.repaint_delay)
-            {
+            } else if let Some(egui_deadline) = Instant::now().checked_add(root_vp.repaint_delay) {
                 next_deadline = Some(match next_deadline {
                     Some(cur) => cur.min(egui_deadline),
                     None => egui_deadline,
@@ -2041,9 +2053,7 @@ fn render_tab_strip(
     actions: &mut UiFrameActions,
 ) {
     egui::Panel::top("tab_strip")
-        .frame(
-            egui::Frame::side_top_panel(root_ui.style()).inner_margin(Margin::symmetric(8, 6)),
-        )
+        .frame(egui::Frame::side_top_panel(root_ui.style()).inner_margin(Margin::symmetric(8, 6)))
         .show(root_ui, |ui| {
             ui.horizontal(|ui| {
                 if ui
@@ -2142,6 +2152,44 @@ fn render_tab_strip(
         });
 }
 
+fn format_toolbar_status(meta: &ActiveTabViewMeta) -> String {
+    match &meta.tab.status {
+        TabStatus::AwaitingCredentials => "Awaiting sign-in…".to_owned(),
+        TabStatus::AwaitingTlsTrust => "Awaiting TLS certificate approval…".to_owned(),
+        TabStatus::Connecting => meta
+            .status_note
+            .clone()
+            .unwrap_or_else(|| "Connecting…".to_owned()),
+        TabStatus::Live {
+            width,
+            height,
+            rtt_ms,
+        } => {
+            let mut parts = vec![format!("{width}×{height}")];
+            if let Some(ms) = rtt_ms {
+                parts.push(format!("{ms} ms"));
+            }
+            if meta.auth.kerberos {
+                parts.push("Kerberos".to_owned());
+            } else if meta.auth.tls {
+                parts.push("TLS".to_owned());
+            }
+            if meta.tab.via_gateway {
+                parts.push("Gateway".to_owned());
+            }
+            if !meta.is_live_session {
+                parts.push("Demo".to_owned());
+            }
+            parts.join(" · ")
+        }
+        TabStatus::Reconnecting { attempt } => {
+            format!("Reconnecting (attempt {attempt})…")
+        }
+        TabStatus::Disconnected { reason } => format!("Disconnected: {reason}"),
+        TabStatus::Failed { error } => format!("Failed: {error}"),
+    }
+}
+
 fn render_session_toolbar(
     root_ui: &mut egui::Ui,
     meta: &ActiveTabViewMeta,
@@ -2157,39 +2205,7 @@ fn render_session_toolbar(
         )
         .show(root_ui, |ui| {
             ui.horizontal(|ui| {
-                let status_text = match &meta.tab.status {
-                    TabStatus::AwaitingCredentials => "Awaiting sign-in…".to_owned(),
-                    TabStatus::AwaitingTlsTrust => "Awaiting TLS certificate approval…".to_owned(),
-                    TabStatus::Connecting => meta
-                        .status_note
-                        .clone()
-                        .unwrap_or_else(|| "Connecting…".to_owned()),
-                    TabStatus::Live {
-                        width,
-                        height,
-                        rtt_ms,
-                    } => {
-                        let mut parts = vec![format!("{width}×{height}")];
-                        if let Some(ms) = rtt_ms {
-                            parts.push(format!("{ms} ms"));
-                        }
-                        if meta.auth.kerberos {
-                            parts.push("Kerberos".to_owned());
-                        } else if meta.auth.tls {
-                            parts.push("TLS".to_owned());
-                        }
-                        if meta.tab.via_gateway {
-                            parts.push("Gateway".to_owned());
-                        }
-                        if !meta.is_live_session {
-                            parts.push("Demo".to_owned());
-                        }
-                        parts.join(" · ")
-                    }
-                    TabStatus::Reconnecting { attempt } => format!("Reconnecting (attempt {attempt})…"),
-                    TabStatus::Disconnected { reason } => format!("Disconnected: {reason}"),
-                    TabStatus::Failed { error } => format!("Failed: {error}"),
-                };
+                let status_text = format_toolbar_status(meta);
 
                 ui.label(RichText::new(meta.tab.host.endpoint()).small().strong());
                 ui.separator();
@@ -2370,7 +2386,9 @@ fn render_active_tab_body(
             );
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                 draw,
-                DesktopBlitCallback { tab_id: active_id.0 },
+                DesktopBlitCallback {
+                    tab_id: active_id.0,
+                },
             ));
             (Some(avail), Some(draw))
         }
@@ -2396,9 +2414,10 @@ fn render_active_tab_body(
                             meta.tab.host.endpoint()
                         )
                     }
-                    _ => meta.status_note.clone().unwrap_or_else(|| {
-                        format!("Connecting to {}…", meta.tab.host.endpoint())
-                    }),
+                    _ => meta
+                        .status_note
+                        .clone()
+                        .unwrap_or_else(|| format!("Connecting to {}…", meta.tab.host.endpoint())),
                 };
                 ui.label(RichText::new(label).strong());
             });
@@ -2534,8 +2553,11 @@ fn submit_egui_frame(
             .render(&mut render_pass, &paint_jobs, &screen_descriptor);
     }
 
-    gpu.queue
-        .submit(user_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+    gpu.queue.submit(
+        user_cmds
+            .into_iter()
+            .chain(std::iter::once(encoder.finish())),
+    );
     gpu.queue.present(surface_texture);
 
     for id in textures_delta.free.drain() {
@@ -2563,7 +2585,9 @@ fn build_winit_custom_cursor(
     if bmp.width == 0 || bmp.height == 0 {
         return None;
     }
-    let expected = usize::from(bmp.width).checked_mul(usize::from(bmp.height))?.checked_mul(4)?;
+    let expected = usize::from(bmp.width)
+        .checked_mul(usize::from(bmp.height))?
+        .checked_mul(4)?;
     if bmp.rgba.len() != expected {
         return None;
     }
@@ -2739,7 +2763,11 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
 impl RdpTabApp {
     /// Handles local escape chords and remote keyboard/pointer forwarding before `egui` sees the event.
     /// Returns `true` when the event was consumed and should not be passed to `egui`.
-    fn intercept_remote_input(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) -> bool {
+    fn intercept_remote_input(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: &WindowEvent,
+    ) -> bool {
         match event {
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
@@ -2763,10 +2791,7 @@ impl RdpTabApp {
                 self.restore_local_cursor();
                 false
             }
-            WindowEvent::KeyboardInput {
-                event: key_ev,
-                ..
-            } => self.handle_keyboard_input(key_ev),
+            WindowEvent::KeyboardInput { event: key_ev, .. } => self.handle_keyboard_input(key_ev),
             WindowEvent::CursorMoved { position, .. } => {
                 self.forward_pointer_move(*position);
                 self.sync_remote_cursor(event_loop);
@@ -2790,10 +2815,7 @@ impl RdpTabApp {
         self.physical_mods
             .on_physical_key(key_ev.physical_key, key_ev.state);
 
-        if !self.has_modal_open()
-            && key_ev.state == ElementState::Pressed
-            && !key_ev.repeat
-        {
+        if !self.has_modal_open() && key_ev.state == ElementState::Pressed && !key_ev.repeat {
             let mods = self.physical_mods.effective(self.modifiers);
             if let Some(chord_key) = map_local_chord_key(key_ev.physical_key)
                 && let Some(action) = self.workspace.resolve_local_chord(mods, chord_key)

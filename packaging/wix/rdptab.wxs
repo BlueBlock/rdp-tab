@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="RDPTab"
+      Manufacturer="BlueBlock"
+      Version="$(var.Version)"
+      UpgradeCode="9F3E7A14-4C8B-4B2E-A1D5-7E2C9B6F3A01"
+      Scope="perMachine"
+      Compressed="yes">
+    <SummaryInformation
+        Description="Fast, native, cross-platform tabbed RDP client powered by IronRDP"
+        Manufacturer="BlueBlock" />
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of RDPTab is already installed."
+        AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/BlueBlock/rdp-tab" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/BlueBlock/rdp-tab/issues" />
+    <Property Id="ARPCOMMENTS" Value="Native Direct3D 12 tabbed RDP and Hyper-V VMConnect client." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RDPTab" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="RDPTab" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="3B1E4C9A-6D2F-4E7B-9A41-2F8C6D1E5B02">
+        <File Id="RdptabExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+        <Environment
+            Id="PathEnv"
+            Name="PATH"
+            Value="[INSTALLFOLDER]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="yes" />
+      </Component>
+
+      <Component Id="DocumentationFiles" Guid="5A2D8F1B-9C4E-4F3A-8B72-6E1D9C4F8A03">
+        <File Id="ReadmeMd" Source="$(var.RepoRoot)\README.md" KeyPath="yes" />
+        <File Id="SecurityMd" Source="$(var.RepoRoot)\SECURITY.md" />
+        <File Id="LicenseMit" Source="$(var.RepoRoot)\LICENSE-MIT" />
+        <File Id="LicenseApache" Source="$(var.RepoRoot)\LICENSE-APACHE" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="7C4F2A8E-1B9D-4A5C-B3E6-8F2A4D7C9E04">
+      <Shortcut
+          Id="ApplicationStartMenuShortcut"
+          Name="RDPTab"
+          Description="Fast native tabbed RDP client"
+          Target="[INSTALLFOLDER]rdptab.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\BlueBlock\RDPTab"
+          Name="installed"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="RDPTab" Level="1">
+      <ComponentGroupRef Id="ProductFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

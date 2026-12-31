@@ -1,0 +1,5 @@
+name: "RDPTab CodeQL Config"
+
+paths-ignore:
+  - tests
+  - "**/tests/**"

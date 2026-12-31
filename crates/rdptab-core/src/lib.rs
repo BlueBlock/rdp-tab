@@ -21,11 +21,10 @@ pub use rdp_import::{
 };
 pub use redact::{redact_host, redact_path, redact_user};
 pub use switcher::{
-    SwitcherCandidate, SwitcherItemKind, SwitcherMatch, fuzzy_match_score,
-    rank_switcher_candidates,
+    SwitcherCandidate, SwitcherItemKind, SwitcherMatch, fuzzy_match_score, rank_switcher_candidates,
 };
 pub use tabs::{
-    AudioPolicy, ClipboardPolicy, ChordAction, KeyChord, Modifiers, TabId, TabModel, TabStatus,
+    AudioPolicy, ChordAction, ClipboardPolicy, KeyChord, Modifiers, TabId, TabModel, TabStatus,
     TabWorkspace,
 };
 pub use trust::{

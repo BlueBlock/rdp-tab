@@ -2,7 +2,9 @@
 //! saved `hosts.toml` entries, discovered read-only `.rdp` files, and Quick Connect.
 
 use egui::text::LayoutJob;
-use egui::{Align, Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, TextFormat, Vec2};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, TextFormat, Vec2,
+};
 use rdptab_core::{
     HostEntry, SwitcherCandidate, SwitcherItemKind, SwitcherMatch, TabId, rank_switcher_candidates,
 };
@@ -64,8 +66,8 @@ impl QuickSwitcherState {
             return Some(act);
         }
 
-        let desired_list_h = (f32::from(u16::try_from(matches.len()).unwrap_or(8)) * 46.0)
-            .clamp(72.0, 360.0);
+        let desired_list_h =
+            (f32::from(u16::try_from(matches.len()).unwrap_or(8)) * 46.0).clamp(72.0, 360.0);
 
         egui::Window::new("Quick Switcher")
             .title_bar(false)
@@ -122,8 +124,7 @@ impl QuickSwitcherState {
                     ui.add_space(16.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("No matching tabs, saved hosts, or .rdp files.")
-                                .weak(),
+                            RichText::new("No matching tabs, saved hosts, or .rdp files.").weak(),
                         );
                     });
                     ui.add_space(16.0);
@@ -209,10 +210,13 @@ fn action_for_match(item: &SwitcherMatch) -> QuickSwitcherAction {
         SwitcherItemKind::OpenTab { tab_id, .. } => QuickSwitcherAction::ActivateTab(*tab_id),
         SwitcherItemKind::SavedHost { .. }
         | SwitcherItemKind::ImportedRdp { .. }
-        | SwitcherItemKind::QuickConnect => item.candidate.host.clone().map_or(
-            QuickSwitcherAction::Close,
-            |h| QuickSwitcherAction::ConnectHost(Box::new(h)),
-        ),
+        | SwitcherItemKind::QuickConnect => item
+            .candidate
+            .host
+            .clone()
+            .map_or(QuickSwitcherAction::Close, |h| {
+                QuickSwitcherAction::ConnectHost(Box::new(h))
+            }),
     }
 }
 
@@ -250,47 +254,48 @@ fn render_switcher_row(
                     );
                     ui.label(job);
                     if !item.candidate.subtitle.is_empty() {
-                        ui.label(
-                            RichText::new(&item.candidate.subtitle)
-                                .small()
-                                .color(if is_selected {
-                                    Color32::from_rgb(203, 213, 225)
-                                } else {
-                                    Color32::from_gray(150)
-                                }),
-                        );
+                        ui.label(RichText::new(&item.candidate.subtitle).small().color(
+                            if is_selected {
+                                Color32::from_rgb(203, 213, 225)
+                            } else {
+                                Color32::from_gray(150)
+                            },
+                        ));
                     }
                 });
 
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    match &item.candidate.kind {
-                        SwitcherItemKind::OpenTab {
-                            status_label,
-                            is_live,
-                            is_active,
-                            ..
-                        } => {
-                            let color = if *is_live {
-                                Color32::from_rgb(52, 211, 153)
-                            } else {
-                                Color32::from_rgb(251, 191, 36)
-                            };
-                            let suffix = if *is_active { " · Active" } else { "" };
-                            ui.label(
-                                RichText::new(format!("{status_label}{suffix}"))
-                                    .small()
-                                    .color(color),
-                            );
-                        }
-                        SwitcherItemKind::ImportedRdp { is_signed: true, .. } => {
-                            ui.label(
-                                RichText::new("Signed")
-                                    .small()
-                                    .color(Color32::from_rgb(52, 211, 153)),
-                            );
-                        }
-                        _ => {}
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| match &item
+                    .candidate
+                    .kind
+                {
+                    SwitcherItemKind::OpenTab {
+                        status_label,
+                        is_live,
+                        is_active,
+                        ..
+                    } => {
+                        let color = if *is_live {
+                            Color32::from_rgb(52, 211, 153)
+                        } else {
+                            Color32::from_rgb(251, 191, 36)
+                        };
+                        let suffix = if *is_active { " · Active" } else { "" };
+                        ui.label(
+                            RichText::new(format!("{status_label}{suffix}"))
+                                .small()
+                                .color(color),
+                        );
                     }
+                    SwitcherItemKind::ImportedRdp {
+                        is_signed: true, ..
+                    } => {
+                        ui.label(
+                            RichText::new("Signed")
+                                .small()
+                                .color(Color32::from_rgb(52, 211, 153)),
+                        );
+                    }
+                    _ => {}
                 });
             });
         });
@@ -314,7 +319,13 @@ fn render_kind_badge(ui: &mut egui::Ui, kind: &SwitcherItemKind) {
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).monospace().small().color(Color32::WHITE).strong());
+            ui.label(
+                RichText::new(label)
+                    .monospace()
+                    .small()
+                    .color(Color32::WHITE)
+                    .strong(),
+            );
         });
 }
 

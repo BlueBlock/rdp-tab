@@ -6,7 +6,9 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, CornerRadius, Margin, Order, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, Margin, Order, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
 use rdptab_core::{TabId, TabModel, TabStatus};
 
 /// Top-edge logical pixel height that triggers revealing the mini-bar.
@@ -331,7 +333,10 @@ mod tests {
         assert!(bar.tick(t0 + Duration::from_millis(500)).is_some());
 
         // Auto-hides after initial reveal duration.
-        assert!(bar.tick(t0 + INITIAL_REVEAL_DURATION + Duration::from_millis(1)).is_none());
+        assert!(
+            bar.tick(t0 + INITIAL_REVEAL_DURATION + Duration::from_millis(1))
+                .is_none()
+        );
         assert!(!bar.visible);
 
         // Moving pointer into top edge reveals immediately.
@@ -345,7 +350,10 @@ mod tests {
         assert!(!bar.on_pointer_move(640.0, 400.0, t2));
         assert!(bar.visible);
         assert!(bar.tick(t2 + Duration::from_millis(200)).is_some());
-        assert!(bar.tick(t2 + AUTO_HIDE_DELAY + Duration::from_millis(1)).is_none());
+        assert!(
+            bar.tick(t2 + AUTO_HIDE_DELAY + Duration::from_millis(1))
+                .is_none()
+        );
         assert!(!bar.visible);
 
         // Pinning keeps bar visible indefinitely.

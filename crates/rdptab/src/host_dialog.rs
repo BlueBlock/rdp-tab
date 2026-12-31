@@ -127,11 +127,7 @@ impl HostEditorDialogState {
         )
     }
 
-    fn from_entry(
-        mode: HostEditorMode,
-        entry: &HostEntry,
-        existing_folders: Vec<String>,
-    ) -> Self {
+    fn from_entry(mode: HostEditorMode, entry: &HostEntry, existing_folders: Vec<String>) -> Self {
         let (is_vmconnect, vm_id, vm_enhanced) = match &entry.transport {
             TransportKind::Standard => (false, String::new(), true),
             TransportKind::HyperVVmConnect {
@@ -478,7 +474,11 @@ impl HostEditorDialogState {
             let mut remove_idx = None;
             for (idx, path) in self.shared_folders.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(path.display().to_string()).monospace().small());
+                    ui.label(
+                        RichText::new(path.display().to_string())
+                            .monospace()
+                            .small(),
+                    );
                     if !path.is_dir() {
                         ui.label(
                             RichText::new("(not found locally)")
@@ -486,7 +486,11 @@ impl HostEditorDialogState {
                                 .color(Color32::from_rgb(251, 191, 36)),
                         );
                     }
-                    if ui.small_button("×").on_hover_text("Remove folder share").clicked() {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Remove folder share")
+                        .clicked()
+                    {
                         remove_idx = Some(idx);
                     }
                 });
@@ -505,7 +509,8 @@ impl HostEditorDialogState {
             );
             let add_enter =
                 folder_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("Add").clicked() || add_enter) && !self.new_shared_folder.trim().is_empty()
+            if (ui.button("Add").clicked() || add_enter)
+                && !self.new_shared_folder.trim().is_empty()
             {
                 self.push_shared_folder(PathBuf::from(self.new_shared_folder.trim()));
                 self.new_shared_folder.clear();
@@ -515,7 +520,8 @@ impl HostEditorDialogState {
                     .button("Browse…")
                     .on_hover_text("Pick a local folder to share over RDPDR")
                     .clicked()
-                && let Some(picked) = pick_folder("Select Folder to Share with Remote Host", owner_hwnd)
+                && let Some(picked) =
+                    pick_folder("Select Folder to Share with Remote Host", owner_hwnd)
             {
                 self.push_shared_folder(picked);
             }
@@ -547,8 +553,7 @@ impl HostEditorDialogState {
         ui.add_space(6.0);
 
         let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        let ctrl_enter =
-            ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+        let ctrl_enter = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
 
         ui.horizontal(|ui| {
             if let HostEditorMode::Edit { original_id } = &self.mode {

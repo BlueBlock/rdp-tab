@@ -183,7 +183,9 @@ pub fn rank_switcher_candidates(
             .into_iter()
             .map(|candidate| {
                 let bonus = match &candidate.kind {
-                    SwitcherItemKind::OpenTab { is_active: true, .. } => 300,
+                    SwitcherItemKind::OpenTab {
+                        is_active: true, ..
+                    } => 300,
                     SwitcherItemKind::OpenTab { .. } => 200,
                     SwitcherItemKind::SavedHost { .. } => 100,
                     SwitcherItemKind::ImportedRdp { .. } => 50,
@@ -247,38 +249,43 @@ pub fn rank_switcher_candidates(
         matched
     };
 
-    // Offer direct Quick Connect when the user typed a valid host[:port] or user@host[:port].
-    if !trimmed.is_empty()
-        && !trimmed.chars().any(char::is_whitespace)
-        && let Some(entry) = HostEntry::from_quick_connect(trimmed)
-    {
-        let already_exact = ranked.iter().any(|m| {
-            m.candidate.host.as_ref().is_some_and(|h| {
-                h.endpoint().eq_ignore_ascii_case(&entry.endpoint())
-                    && h.username.as_deref().map(str::to_ascii_lowercase)
-                        == entry.username.as_deref().map(str::to_ascii_lowercase)
-            })
-        });
-        if !already_exact {
-            let subtitle = match &entry.username {
-                Some(user) => format!("Quick Connect as {user} -> {}", entry.endpoint()),
-                None => format!("Quick Connect -> {}", entry.endpoint()),
-            };
-            ranked.push(SwitcherMatch {
-                candidate: SwitcherCandidate {
-                    kind: SwitcherItemKind::QuickConnect,
-                    title: format!("Connect to {trimmed}"),
-                    subtitle,
-                    search_fields: Vec::new(),
-                    host: Some(entry),
-                },
-                score: i32::MIN + 1,
-                title_match_indices: Vec::new(),
-            });
-        }
-    }
-
+    maybe_append_quick_connect(trimmed, &mut ranked);
     ranked
+}
+
+fn maybe_append_quick_connect(trimmed: &str, ranked: &mut Vec<SwitcherMatch>) {
+    // Offer direct Quick Connect when the user typed a valid host[:port] or user@host[:port].
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return;
+    }
+    let Some(entry) = HostEntry::from_quick_connect(trimmed) else {
+        return;
+    };
+    let already_exact = ranked.iter().any(|m| {
+        m.candidate.host.as_ref().is_some_and(|h| {
+            h.endpoint().eq_ignore_ascii_case(&entry.endpoint())
+                && h.username.as_deref().map(str::to_ascii_lowercase)
+                    == entry.username.as_deref().map(str::to_ascii_lowercase)
+        })
+    });
+    if already_exact {
+        return;
+    }
+    let subtitle = match &entry.username {
+        Some(user) => format!("Quick Connect as {user} -> {}", entry.endpoint()),
+        None => format!("Quick Connect -> {}", entry.endpoint()),
+    };
+    ranked.push(SwitcherMatch {
+        candidate: SwitcherCandidate {
+            kind: SwitcherItemKind::QuickConnect,
+            title: format!("Connect to {trimmed}"),
+            subtitle,
+            search_fields: Vec::new(),
+            host: Some(entry),
+        },
+        score: i32::MIN + 1,
+        title_match_indices: Vec::new(),
+    });
 }
 
 fn score_candidate(candidate: &SwitcherCandidate, tokens: &[&str]) -> Option<(i32, Vec<usize>)> {
@@ -319,7 +326,13 @@ fn score_candidate(candidate: &SwitcherCandidate, tokens: &[&str]) -> Option<(i3
 mod tests {
     use super::*;
 
-    fn host_candidate(id: &str, name: &str, folder: &str, addr: &str, tags: &[&str]) -> SwitcherCandidate {
+    fn host_candidate(
+        id: &str,
+        name: &str,
+        folder: &str,
+        addr: &str,
+        tags: &[&str],
+    ) -> SwitcherCandidate {
         let mut entry = HostEntry::from_quick_connect(addr).unwrap();
         entry.id = id.to_owned();
         entry.name = name.to_owned();
@@ -360,7 +373,13 @@ mod tests {
                 search_fields: vec!["rust".to_owned()],
                 host: None,
             },
-            host_candidate("sql-01", "SQL Primary", "Prod/DB", "192.0.2.40:3389", &["sql", "prod"]),
+            host_candidate(
+                "sql-01",
+                "SQL Primary",
+                "Prod/DB",
+                "192.0.2.40:3389",
+                &["sql", "prod"],
+            ),
             SwitcherCandidate {
                 kind: SwitcherItemKind::ImportedRdp {
                     source_path: PathBuf::from("C:\\rdp\\EdgeGW.rdp"),
@@ -376,9 +395,18 @@ mod tests {
         // Empty query puts open tabs first, then saved hosts, then imported .rdp files.
         let empty = rank_switcher_candidates("", candidates.clone());
         assert_eq!(empty.len(), 3);
-        assert!(matches!(empty[0].candidate.kind, SwitcherItemKind::OpenTab { .. }));
-        assert!(matches!(empty[1].candidate.kind, SwitcherItemKind::SavedHost { .. }));
-        assert!(matches!(empty[2].candidate.kind, SwitcherItemKind::ImportedRdp { .. }));
+        assert!(matches!(
+            empty[0].candidate.kind,
+            SwitcherItemKind::OpenTab { .. }
+        ));
+        assert!(matches!(
+            empty[1].candidate.kind,
+            SwitcherItemKind::SavedHost { .. }
+        ));
+        assert!(matches!(
+            empty[2].candidate.kind,
+            SwitcherItemKind::ImportedRdp { .. }
+        ));
 
         // Multi-token query matches folder + tag cleanly.
         let sql = rank_switcher_candidates("prod sql", candidates.clone());
@@ -388,7 +416,10 @@ mod tests {
         // Direct host query appends Quick Connect fallback.
         let direct = rank_switcher_candidates("ops@198.51.100.7:3391", candidates);
         assert_eq!(direct.len(), 1);
-        assert!(matches!(direct[0].candidate.kind, SwitcherItemKind::QuickConnect));
+        assert!(matches!(
+            direct[0].candidate.kind,
+            SwitcherItemKind::QuickConnect
+        ));
         assert_eq!(direct[0].candidate.host.as_ref().unwrap().port, 3391);
     }
 }

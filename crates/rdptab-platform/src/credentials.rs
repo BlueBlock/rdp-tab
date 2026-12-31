@@ -43,7 +43,10 @@ impl std::fmt::Debug for SecretCredential {
 
 /// Formats the canonical OS credential target name for a `host:port` endpoint.
 pub fn credential_target_name(endpoint: &str) -> String {
-    format!("{CREDENTIAL_TARGET_PREFIX}{}", endpoint.trim().to_ascii_lowercase())
+    format!(
+        "{CREDENTIAL_TARGET_PREFIX}{}",
+        endpoint.trim().to_ascii_lowercase()
+    )
 }
 
 /// Cross-platform OS credential store boundary.
@@ -93,7 +96,10 @@ mod windows_impl {
     pub struct WindowsCredentialManager;
 
     fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     impl CredentialStore for WindowsCredentialManager {
@@ -107,7 +113,12 @@ mod windows_impl {
 
             // SAFETY: `target` is NUL-terminated UTF-16 and `cred_ptr` is freed via `CredFree`.
             let res = unsafe {
-                CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &raw mut cred_ptr)
+                CredReadW(
+                    PCWSTR(target.as_ptr()),
+                    CRED_TYPE_GENERIC,
+                    None,
+                    &raw mut cred_ptr,
+                )
             };
             if let Err(err) = res {
                 if err.code() == ERROR_NOT_FOUND.to_hresult() {

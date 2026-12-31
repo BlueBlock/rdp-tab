@@ -238,7 +238,9 @@ impl TabWorkspace {
             .active_tab
             .and_then(|id| self.tabs.iter().position(|t| t.id == id))
             .unwrap_or(0);
-        let next = (cur.cast_signed() + delta).rem_euclid(len.cast_signed()).cast_unsigned();
+        let next = (cur.cast_signed() + delta)
+            .rem_euclid(len.cast_signed())
+            .cast_unsigned();
         let id = self.tabs[next].id;
         self.active_tab = Some(id);
         self.tab_wall_open = false;

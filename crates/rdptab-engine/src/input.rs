@@ -8,7 +8,9 @@ use std::fmt;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use smallvec::SmallVec;
 
-pub use ironrdp_input::{MouseButton, MousePosition, Operation as InputOp, Scancode, WheelRotations};
+pub use ironrdp_input::{
+    MouseButton, MousePosition, Operation as InputOp, Scancode, WheelRotations,
+};
 
 /// Standard PC/AT Set-1 scancode for Left Control.
 pub const SCANCODE_LCTRL: Scancode = Scancode::from_u8(false, 0x1D);

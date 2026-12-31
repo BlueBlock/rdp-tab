@@ -13,7 +13,6 @@ pub mod resize;
 pub mod session;
 pub mod tls;
 
-pub use ironrdp_client::rdp::CliprdrBackendFactory;
 pub use demo::spawn_demo_session;
 pub use frame::{
     AutoReconnectResponder, DesktopFrameUpdate, DirtyRect, PointerBitmap, RemotePointer,
@@ -23,6 +22,7 @@ pub use input::{
     InputOp, MouseButton, MousePosition, SCANCODE_DELETE, SCANCODE_LALT, SCANCODE_LCTRL, Scancode,
     TabInputState, WheelRotations,
 };
+pub use ironrdp_client::rdp::CliprdrBackendFactory;
 pub use resize::{
     DEFAULT_RESIZE_DEBOUNCE, MAX_DISPLAY_DIMENSION, MIN_DISPLAY_DIMENSION, ResizeDebouncer,
     ResizeTarget,

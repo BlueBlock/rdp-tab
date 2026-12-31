@@ -176,112 +176,116 @@ impl fmt::Debug for TofuContext {
 ///
 /// Invoked by `rustls` only when platform root / hostname validation fails.
 pub fn build_tofu_cert_callback(ctx: TofuContext) -> CertificateValidationCallback {
-    Arc::new(move |cert_der: &[u8], endpoint: &str, validation_error: &str| -> bool {
-        if ctx.cancelled.load(Ordering::Acquire) {
-            return false;
-        }
-
-        let summary = inspect_certificate_der(cert_der);
-        let canonical_endpoint = endpoint.trim().to_ascii_lowercase();
-
-        // Fast path 1: already accepted for this tab session (`TrustOnce`).
-        {
-            let session_trusted = ctx
-                .session_trusted
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if session_trusted.contains(&summary.sha256_hex) {
-                return true;
+    Arc::new(
+        move |cert_der: &[u8], endpoint: &str, validation_error: &str| -> bool {
+            if ctx.cancelled.load(Ordering::Acquire) {
+                return false;
             }
-        }
 
-        // Fast path 2: already pinned in `known_certs.toml` (`TrustAndPin`).
-        let previous_fingerprint = {
-            let store = ctx
-                .trust_store
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match store.check(&canonical_endpoint, &summary.sha256_hex) {
-                Ok(CertCheck::Trusted) => return true,
-                Ok(CertCheck::Mismatch { expected, .. }) => {
-                    Some(format_fingerprint_colons(&expected))
+            let summary = inspect_certificate_der(cert_der);
+            let canonical_endpoint = endpoint.trim().to_ascii_lowercase();
+
+            // Fast path 1: already accepted for this tab session (`TrustOnce`).
+            {
+                let session_trusted = ctx
+                    .session_trusted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if session_trusted.contains(&summary.sha256_hex) {
+                    return true;
                 }
-                Ok(CertCheck::Unknown { .. }) | Err(_) => None,
             }
-        };
 
-        // Ask the UI interactively without starving the multi-threaded Tokio runtime.
-        let (responder, decision_rx) = TlsPromptResponder::pair();
-        let prompt = TlsCertPrompt {
-            endpoint: canonical_endpoint.clone(),
-            summary: summary.clone(),
-            previous_fingerprint,
-            validation_error: validation_error.to_owned(),
-        };
+            // Fast path 2: already pinned in `known_certs.toml` (`TrustAndPin`).
+            let previous_fingerprint = {
+                let store = ctx
+                    .trust_store
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match store.check(&canonical_endpoint, &summary.sha256_hex) {
+                    Ok(CertCheck::Trusted) => return true,
+                    Ok(CertCheck::Mismatch { expected, .. }) => {
+                        Some(format_fingerprint_colons(&expected))
+                    }
+                    Ok(CertCheck::Unknown { .. }) | Err(_) => None,
+                }
+            };
 
-        let event = SessionEvent::TlsCertPrompt {
-            tab_id: ctx.tab_id,
-            prompt: Box::new(prompt),
-            responder,
-        };
+            // Ask the UI interactively without starving the multi-threaded Tokio runtime.
+            let (responder, decision_rx) = TlsPromptResponder::pair();
+            let prompt = TlsCertPrompt {
+                endpoint: canonical_endpoint.clone(),
+                summary: summary.clone(),
+                previous_fingerprint,
+                validation_error: validation_error.to_owned(),
+            };
 
-        let decision = run_blocking_safe(|| {
-            if ctx.event_tx.blocking_send(event).is_err() {
-                return TlsTrustDecision::Reject;
-            }
-            if let Some(wake) = &ctx.wake_ui {
-                wake();
-            }
-            loop {
-                if ctx.cancelled.load(Ordering::Acquire) {
+            let event = SessionEvent::TlsCertPrompt {
+                tab_id: ctx.tab_id,
+                prompt: Box::new(prompt),
+                responder,
+            };
+
+            let decision = run_blocking_safe(|| {
+                if ctx.event_tx.blocking_send(event).is_err() {
                     return TlsTrustDecision::Reject;
                 }
-                match decision_rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(decision) => return decision,
-                    Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(wake) = &ctx.wake_ui {
+                    wake();
+                }
+                loop {
+                    if ctx.cancelled.load(Ordering::Acquire) {
                         return TlsTrustDecision::Reject;
                     }
-                }
-            }
-        });
-
-        match decision {
-            TlsTrustDecision::TrustAndPin => {
-                {
-                    let mut store = ctx
-                        .trust_store
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    let subject = if summary.parse_warning.is_none() {
-                        Some(summary.subject.clone())
-                    } else {
-                        None
-                    };
-                    if let Err(err) = store.pin(&canonical_endpoint, &summary.sha256_hex, subject) {
-                        warn!(%err, endpoint = %canonical_endpoint, "Failed to record TLS certificate pin in memory");
-                    } else if let Some(path) = &ctx.trust_store_path
-                        && let Err(err) = store.save_to_file_atomic(path)
-                    {
-                        warn!(%err, path = %path.display(), "Failed to persist known_certs.toml");
+                    match decision_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(decision) => return decision,
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                            return TlsTrustDecision::Reject;
+                        }
                     }
                 }
-                ctx.session_trusted
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(summary.sha256_hex);
-                true
+            });
+
+            match decision {
+                TlsTrustDecision::TrustAndPin => {
+                    {
+                        let mut store = ctx
+                            .trust_store
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let subject = if summary.parse_warning.is_none() {
+                            Some(summary.subject.clone())
+                        } else {
+                            None
+                        };
+                        if let Err(err) =
+                            store.pin(&canonical_endpoint, &summary.sha256_hex, subject)
+                        {
+                            warn!(%err, endpoint = %canonical_endpoint, "Failed to record TLS certificate pin in memory");
+                        } else if let Some(path) = &ctx.trust_store_path
+                            && let Err(err) = store.save_to_file_atomic(path)
+                        {
+                            warn!(%err, path = %path.display(), "Failed to persist known_certs.toml");
+                        }
+                    }
+                    ctx.session_trusted
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(summary.sha256_hex);
+                    true
+                }
+                TlsTrustDecision::TrustOnce => {
+                    ctx.session_trusted
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(summary.sha256_hex);
+                    true
+                }
+                TlsTrustDecision::Reject => false,
             }
-            TlsTrustDecision::TrustOnce => {
-                ctx.session_trusted
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(summary.sha256_hex);
-                true
-            }
-            TlsTrustDecision::Reject => false,
-        }
-    })
+        },
+    )
 }
 
 /// Runs a blocking wait safely whether invoked on a multi-threaded Tokio worker or a plain thread.
@@ -333,7 +337,8 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // Different cert triggers a mismatch prompt; rejecting returns false.
-        let handle = std::thread::spawn(move || cb(cert_b, "lab.example.invalid:3389", "self-signed"));
+        let handle =
+            std::thread::spawn(move || cb(cert_b, "lab.example.invalid:3389", "self-signed"));
         let ev = rx.blocking_recv().expect("expected TLS prompt");
         match ev {
             SessionEvent::TlsCertPrompt {
@@ -368,7 +373,8 @@ mod tests {
 
         // TrustOnce accepts and caches in-memory for this tab without pinning to TrustStore.
         let cb_once = Arc::clone(&cb);
-        let h1 = std::thread::spawn(move || cb_once(cert_a, "once.example.invalid:3389", "unknown CA"));
+        let h1 =
+            std::thread::spawn(move || cb_once(cert_a, "once.example.invalid:3389", "unknown CA"));
         if let Some(SessionEvent::TlsCertPrompt { responder, .. }) = rx.blocking_recv() {
             responder.respond(TlsTrustDecision::TrustOnce);
         }
@@ -380,7 +386,8 @@ mod tests {
 
         // TrustAndPin records pin in TrustStore.
         let cb_pin = Arc::clone(&cb);
-        let h2 = std::thread::spawn(move || cb_pin(cert_b, "pin.example.invalid:3389", "unknown CA"));
+        let h2 =
+            std::thread::spawn(move || cb_pin(cert_b, "pin.example.invalid:3389", "unknown CA"));
         if let Some(SessionEvent::TlsCertPrompt { responder, .. }) = rx.blocking_recv() {
             responder.respond(TlsTrustDecision::TrustAndPin);
         }
@@ -430,7 +437,11 @@ mod tests {
         let handle = rt.handle().clone();
         let worker = std::thread::spawn(move || {
             handle.block_on(async move {
-                cb(b"block-on-cert", "blockon.example.invalid:3389", "self-signed")
+                cb(
+                    b"block-on-cert",
+                    "blockon.example.invalid:3389",
+                    "self-signed",
+                )
             })
         });
 

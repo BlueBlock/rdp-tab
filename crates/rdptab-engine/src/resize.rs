@@ -136,8 +136,15 @@ mod tests {
         debouncer.request(r1, t0);
         debouncer.request(r2, t0 + Duration::from_millis(100));
 
-        assert!(debouncer.take_ready(t0 + Duration::from_millis(300)).is_none());
-        assert_eq!(debouncer.take_ready(t0 + Duration::from_millis(350)), Some(r2));
+        assert!(
+            debouncer
+                .take_ready(t0 + Duration::from_millis(300))
+                .is_none()
+        );
+        assert_eq!(
+            debouncer.take_ready(t0 + Duration::from_millis(350)),
+            Some(r2)
+        );
         assert!(debouncer.next_deadline().is_none());
 
         // Returning to previous size after commit fires cleanly, whereas repeating r2 is a no-op.

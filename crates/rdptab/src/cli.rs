@@ -37,10 +37,12 @@ pub enum Commands {
         #[arg(long, default_value_t = 3)]
         tabs: usize,
     },
-    /// Launch GUI and open one or more `.rdp` files read-only as live tabs.
+    /// Launch GUI and open zero or more `.rdp` files read-only as live tabs.
+    ///
+    /// Accepting zero paths allows desktop launchers (`Exec=rdptab open %F`) to start the GUI
+    /// cleanly both with and without `.rdp` file arguments.
     Open {
         /// Paths to `.rdp` files.
-        #[arg(required = true)]
         files: Vec<PathBuf>,
     },
     /// Launch GUI and connect to a live RDP host (`host`, `host:port`, or `user@host:port`).
@@ -60,4 +62,25 @@ pub enum Commands {
         #[arg(long, value_name = "VM_GUID")]
         vmconnect: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_subcommand_accepts_zero_files_for_desktop_launcher() {
+        let cli = Cli::try_parse_from(["rdptab", "open"]).expect("zero-arg `rdptab open` parses");
+        assert!(matches!(cli.command, Some(Commands::Open { files }) if files.is_empty()));
+    }
+
+    #[test]
+    fn open_subcommand_accepts_multiple_rdp_files() {
+        let cli = Cli::try_parse_from(["rdptab", "open", "a.rdp", "b.rdp"])
+            .expect("multi-file `rdptab open` parses");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Open { files }) if files == vec![PathBuf::from("a.rdp"), PathBuf::from("b.rdp")]
+        ));
+    }
 }

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ironrdp_client::config::{
-    ClipboardType, Config, ConfigBuilder, Destination, SspiBackend, TransportKind as IronTransportKind,
+    ClipboardType, Config, ConfigBuilder, Destination, SspiBackend,
+    TransportKind as IronTransportKind,
 };
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{
@@ -217,7 +218,9 @@ impl SessionHandle {
         match &self.inner {
             SessionHandleInner::Live(live) => live
                 .input_sender
-                .try_send(RdpInputEvent::FastPath(TabInputState::ctrl_alt_del_sequence()))
+                .try_send(RdpInputEvent::FastPath(
+                    TabInputState::ctrl_alt_del_sequence(),
+                ))
                 .is_ok(),
             SessionHandleInner::Demo(_) => false,
         }
@@ -428,21 +431,23 @@ fn apply_credentials_config(
         if connect.host.gateway.is_some()
             && matches!(connect.host.transport, TransportKind::Standard)
         {
-            let gw_user = creds
-                .gateway_username
-                .clone()
-                .unwrap_or_else(|| format_qualified_username(&creds.username, creds.domain.as_deref()));
-            let gw_pass = creds
-                .gateway_password
-                .as_ref()
-                .map_or_else(|| creds.password.as_str().to_owned(), |p| p.as_str().to_owned());
+            let gw_user = creds.gateway_username.clone().unwrap_or_else(|| {
+                format_qualified_username(&creds.username, creds.domain.as_deref())
+            });
+            let gw_pass = creds.gateway_password.as_ref().map_or_else(
+                || creds.password.as_str().to_owned(),
+                |p| p.as_str().to_owned(),
+            );
             builder = builder
                 .with_gateway_username(gw_user)
                 .with_gateway_password(gw_pass);
         }
     } else {
         let allows_credential_free = cfg!(windows)
-            && matches!(connect.host.transport, TransportKind::HyperVVmConnect { .. });
+            && matches!(
+                connect.host.transport,
+                TransportKind::HyperVVmConnect { .. }
+            );
         if !allows_credential_free {
             return Err(SessionConfigError::MissingCredentials(
                 connect.host.endpoint(),
@@ -673,8 +678,10 @@ fn translate_output_event(
                 *current_height = h;
                 debouncer.record_server_size(w, h);
             }
-            DesktopFrameUpdate::from_ironrdp(update)
-                .map(|frame| SessionEvent::Frame { tab_id, update: frame })
+            DesktopFrameUpdate::from_ironrdp(update).map(|frame| SessionEvent::Frame {
+                tab_id,
+                update: frame,
+            })
         }
         RdpOutputEvent::Image {
             buffer,
@@ -685,8 +692,12 @@ fn translate_output_event(
             *current_height = height.get();
             debouncer.record_server_size(width.get(), height.get());
             let region = DirtyRect::full(width, height);
-            DesktopFrameUpdate::new(buffer, width, height, region)
-                .map(|frame| SessionEvent::Frame { tab_id, update: frame })
+            DesktopFrameUpdate::new(buffer, width, height, region).map(|frame| {
+                SessionEvent::Frame {
+                    tab_id,
+                    update: frame,
+                }
+            })
         }
         RdpOutputEvent::PointerDefault => Some(SessionEvent::Pointer {
             tab_id,
@@ -846,7 +857,9 @@ fn normalize_gateway_endpoint(raw: &str) -> String {
 
 fn format_qualified_username(username: &str, domain: Option<&str>) -> String {
     match domain.map(str::trim).filter(|d| !d.is_empty()) {
-        Some(d) if !username.contains('\\') && !username.contains('@') => format!("{d}\\{username}"),
+        Some(d) if !username.contains('\\') && !username.contains('@') => {
+            format!("{d}\\{username}")
+        }
         _ => username.to_owned(),
     }
 }
@@ -913,8 +926,8 @@ mod tests {
     fn build_ironrdp_config_requires_credentials_for_standard_rdp() {
         let (tx, _rx) = mpsc::channel(4);
         let cfg = sample_connect_config(None);
-        let err = build_ironrdp_config(TabId(1), &cfg, tx, Arc::new(AtomicBool::new(false)))
-            .unwrap_err();
+        let err =
+            build_ironrdp_config(TabId(1), &cfg, tx, Arc::new(AtomicBool::new(false))).unwrap_err();
         assert!(matches!(err, SessionConfigError::MissingCredentials(_)));
     }
 
@@ -934,16 +947,16 @@ mod tests {
 
         assert_eq!(built.destination().name(), "win-01.example.invalid");
         assert_eq!(built.destination().port(), 3389);
-        assert_eq!(built.certificate_validation(), CertificateValidation::Strict);
+        assert_eq!(
+            built.certificate_validation(),
+            CertificateValidation::Strict
+        );
         assert!(built.certificate_validation_callback().is_some());
         assert!(built.parallel_graphics_enabled());
         assert_eq!(built.connector().desktop_size.width, 1360);
         assert_eq!(built.connector().desktop_size.height, 769);
         assert!(built.connector().support_dyn_vc_gfx_protocol);
-        assert!(matches!(
-            built.channels().clipboard,
-            ClipboardType::Disable
-        ));
+        assert!(matches!(built.channels().clipboard, ClipboardType::Disable));
     }
 
     #[test]

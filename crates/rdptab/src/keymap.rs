@@ -448,7 +448,10 @@ mod tests {
 
     #[test]
     fn maps_standard_and_extended_scancodes() {
-        assert_eq!(map_key_code(KeyCode::KeyA), Some((Scancode::from_u8(false, 0x1E), false)));
+        assert_eq!(
+            map_key_code(KeyCode::KeyA),
+            Some((Scancode::from_u8(false, 0x1E), false))
+        );
         assert_eq!(
             map_key_code(KeyCode::Delete),
             Some((Scancode::from_u8(true, 0x53), false))
@@ -468,7 +471,10 @@ mod tests {
         assert!((draw.height() - 562.5).abs() < 0.01);
 
         // Pointer over sidebar returns None.
-        assert!(window_pos_to_remote(PhysicalPosition::new(100.0, 200.0), draw, 1.0, (1920, 1080)).is_none());
+        assert!(
+            window_pos_to_remote(PhysicalPosition::new(100.0, 200.0), draw, 1.0, (1920, 1080))
+                .is_none()
+        );
 
         // Pointer at center of draw rect maps to center of 1920x1080.
         let center = draw.center();
@@ -486,7 +492,10 @@ mod tests {
     #[test]
     fn physical_modifier_tracker_preserves_ctrl_alt_even_if_winit_clears_it() {
         let mut tracker = LocalModifierTracker::default();
-        tracker.on_physical_key(PhysicalKey::Code(KeyCode::ControlLeft), ElementState::Pressed);
+        tracker.on_physical_key(
+            PhysicalKey::Code(KeyCode::ControlLeft),
+            ElementState::Pressed,
+        );
         tracker.on_physical_key(PhysicalKey::Code(KeyCode::AltLeft), ElementState::Pressed);
 
         // Even with empty winit ModifiersState (e.g. AltGr masking), Ctrl+Alt is still detected.

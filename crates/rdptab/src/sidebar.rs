@@ -88,7 +88,14 @@ pub fn render_sidebar(
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    render_watched_rdp_section(ui, library, rdp_snapshot, state, owner_hwnd, actions);
+                    render_watched_rdp_section(
+                        ui,
+                        library,
+                        rdp_snapshot,
+                        state,
+                        owner_hwnd,
+                        actions,
+                    );
                 });
         });
 }
@@ -176,11 +183,7 @@ fn render_quick_connect(
     });
 }
 
-fn render_search_and_tags(
-    ui: &mut egui::Ui,
-    library: &HostLibrary,
-    state: &mut SidebarState,
-) {
+fn render_search_and_tags(ui: &mut egui::Ui, library: &HostLibrary, state: &mut SidebarState) {
     ui.horizontal(|ui| {
         let width = if state.search_input.is_empty() {
             ui.available_width()
@@ -315,11 +318,7 @@ fn render_folder_node(
     });
 }
 
-fn render_saved_host_row(
-    ui: &mut egui::Ui,
-    host: &HostEntry,
-    actions: &mut SidebarActions,
-) {
+fn render_saved_host_row(ui: &mut egui::Ui, host: &HostEntry, actions: &mut SidebarActions) {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(30, 41, 59, 120))
         .corner_radius(CornerRadius::same(6))
@@ -394,12 +393,9 @@ fn render_watched_rdp_section(
 ) {
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!(
-                "Watched .rdp ({})",
-                rdp_snapshot.total_rdp_files()
-            ))
-            .small()
-            .strong(),
+            RichText::new(format!("Watched .rdp ({})", rdp_snapshot.total_rdp_files()))
+                .small()
+                .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
@@ -433,12 +429,13 @@ fn render_watched_rdp_section(
             egui::TextEdit::singleline(&mut state.watch_dir_input)
                 .hint_text("Folder containing .rdp files…"),
         );
-        let enter_add =
-            input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter_add = input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             let trimmed = state.watch_dir_input.trim();
-            if ui.add_enabled(!trimmed.is_empty(), egui::Button::new("Add")).clicked()
+            if ui
+                .add_enabled(!trimmed.is_empty(), egui::Button::new("Add"))
+                .clicked()
                 || (enter_add && !trimmed.is_empty())
             {
                 actions.add_watch_dir = Some(PathBuf::from(trimmed));
@@ -471,16 +468,10 @@ fn render_watched_rdp_section(
     }
 
     let query = state.search_input.trim().to_ascii_lowercase();
-    let tag_filter = state
-        .selected_tag
-        .as_deref()
-        .map(str::to_ascii_lowercase);
+    let tag_filter = state.selected_tag.as_deref().map(str::to_ascii_lowercase);
 
     for watch_dir in &library.rdp_watch_dirs {
-        let folder_state = rdp_snapshot
-            .folders
-            .iter()
-            .find(|f| f.root == *watch_dir);
+        let folder_state = rdp_snapshot.folders.iter().find(|f| f.root == *watch_dir);
         render_watched_folder_group(
             ui,
             watch_dir,
@@ -522,8 +513,12 @@ fn render_watched_folder_group(
     };
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{dir_label} ({count_suffix})")).small().strong())
-            .on_hover_text(watch_dir.display().to_string());
+        ui.label(
+            RichText::new(format!("{dir_label} ({count_suffix})"))
+                .small()
+                .strong(),
+        )
+        .on_hover_text(watch_dir.display().to_string());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("×")
@@ -646,14 +641,10 @@ fn render_rdp_item_row(ui: &mut egui::Ui, rdp: &ImportedRdp, actions: &mut Sideb
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text(
-                                rdp.source_path
-                                    .as_ref()
-                                    .map_or_else(
-                                        || rdp.host.endpoint(),
-                                        |p| format!("Launch read-only: {}", p.display()),
-                                    ),
-                            );
+                            .on_hover_text(rdp.source_path.as_ref().map_or_else(
+                                || rdp.host.endpoint(),
+                                |p| format!("Launch read-only: {}", p.display()),
+                            ));
                         if resp.clicked() {
                             actions.connect_host = Some(rdp.host.clone());
                         }

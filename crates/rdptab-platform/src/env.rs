@@ -93,10 +93,8 @@ pub fn keyboard_layout() -> Option<u32> {
     {
         let mut name = [0u16; 9];
         // SAFETY: `name` has length `KL_NAMELENGTH` (9 UTF-16 code units).
-        unsafe {
-            windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW(&mut name)
-        }
-        .ok()?;
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW(&mut name) }
+            .ok()?;
         let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
         u32::from_str_radix(&String::from_utf16_lossy(&name[..len]), 16).ok()
     }

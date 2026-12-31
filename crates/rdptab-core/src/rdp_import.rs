@@ -242,7 +242,9 @@ fn collect_snapshot_recursive(
     let read_dir = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(err) => {
-            snapshot.dir_errors.push((dir.to_path_buf(), err.to_string()));
+            snapshot
+                .dir_errors
+                .push((dir.to_path_buf(), err.to_string()));
             return;
         }
     };
@@ -371,7 +373,9 @@ fn is_rdp_file(path: &Path) -> bool {
 fn decode_rdp_text(bytes: &[u8]) -> Result<String, RdpImportError> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         if rest.len() % 2 != 0 {
-            return Err(RdpImportError::Encoding("odd UTF-16 LE byte length".to_owned()));
+            return Err(RdpImportError::Encoding(
+                "odd UTF-16 LE byte length".to_owned(),
+            ));
         }
         let units: Vec<u16> = rest
             .as_chunks::<2>()
@@ -384,7 +388,9 @@ fn decode_rdp_text(bytes: &[u8]) -> Result<String, RdpImportError> {
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         if rest.len() % 2 != 0 {
-            return Err(RdpImportError::Encoding("odd UTF-16 BE byte length".to_owned()));
+            return Err(RdpImportError::Encoding(
+                "odd UTF-16 BE byte length".to_owned(),
+            ));
         }
         let units: Vec<u16> = rest
             .as_chunks::<2>()

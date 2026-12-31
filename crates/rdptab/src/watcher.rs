@@ -46,9 +46,12 @@ impl RdpWatchSnapshot {
 
     /// Iterates over every `(watch_root, imported_rdp)` pair across all watched folders.
     pub fn all_imported(&self) -> impl Iterator<Item = (&Path, &ImportedRdp)> {
-        self.folders
-            .iter()
-            .flat_map(|folder| folder.imported.iter().map(move |rdp| (folder.root.as_path(), rdp)))
+        self.folders.iter().flat_map(|folder| {
+            folder
+                .imported
+                .iter()
+                .map(move |rdp| (folder.root.as_path(), rdp))
+        })
     }
 }
 
@@ -194,9 +197,8 @@ async fn scan_changed_dirs(
 
         for dir in dirs_owned {
             let snap_opt = snapshot_rdp_directory(&dir, WATCH_MAX_DEPTH).ok();
-            let dir_changed = force
-                || prev_snaps.get(&dir) != Some(&snap_opt)
-                || !prev_states.contains_key(&dir);
+            let dir_changed =
+                force || prev_snaps.get(&dir) != Some(&snap_opt) || !prev_states.contains_key(&dir);
 
             let state = if dir_changed {
                 changed = true;
@@ -231,7 +233,12 @@ async fn scan_changed_dirs(
             ordered.push(state);
         }
 
-        (changed, next_snaps, next_states, RdpWatchSnapshot { folders: ordered })
+        (
+            changed,
+            next_snaps,
+            next_states,
+            RdpWatchSnapshot { folders: ordered },
+        )
     })
     .await
     .ok()?;

@@ -55,7 +55,8 @@ mod windows_picker {
 
     pub fn pick_folder_win32(title: &str, owner_hwnd: Option<isize>) -> Option<PathBuf> {
         // SAFETY: Initializes COM STA if not already initialized on this thread.
-        let init_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let init_hr =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         let _com_guard = ComGuard(init_hr.is_ok());
 
         // SAFETY: Standard in-proc `CLSID_FileOpenDialog` instantiation.

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RDPTab
+GenericName=Remote Desktop Client
+Comment=Fast, native, tabbed RDP client powered by IronRDP
+Exec=rdptab open %F
+Terminal=false
+Categories=Network;RemoteAccess;
+MimeType=application/x-rdp;
+Keywords=rdp;remote;desktop;windows;ironrdp;
+StartupWMClass=rdptab

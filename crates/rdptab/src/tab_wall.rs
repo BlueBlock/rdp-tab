@@ -4,7 +4,9 @@
 //! [`DesktopBlitCallback`] with zero texture copies, adding status badges,
 //! Reconnect / Close actions, and smooth keyboard + mouse navigation.
 
-use egui::{Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
+};
 use rdptab_core::{TabId, TabModel, TabStatus, TransportKind};
 use rdptab_gpu::DesktopBlitCallback;
 
@@ -316,8 +318,7 @@ fn render_tab_wall_card(
                 // Card footer with status dot, host info, and Reconnect / Close actions
                 ui.horizontal(|ui| {
                     let (dot_color, _) = status_badge_style(&tile.tab.status);
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                     ui.painter()
                         .circle_filled(dot_rect.center(), 4.5, dot_color);
 
@@ -338,11 +339,7 @@ fn render_tab_wall_card(
                     ui.label(RichText::new(tile.tab.host.endpoint()).small().weak());
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Close tab")
-                            .clicked()
-                        {
+                        if ui.small_button("×").on_hover_text("Close tab").clicked() {
                             actions.close_tab = Some(tile.tab.id);
                         }
                         let can_reconnect = tile.is_live_session
@@ -392,11 +389,7 @@ fn paint_non_live_placeholder(painter: &egui::Painter, rect: Rect, tile: &TabWal
 fn paint_preview_overlay_badges(painter: &egui::Painter, rect: Rect, tile: &TabWallTileMeta) {
     let (dot_color, status_text) = status_badge_style(&tile.tab.status);
     let badge_pos = Pos2::new(rect.left() + 8.0, rect.top() + 8.0);
-    let galley = painter.layout_no_wrap(
-        status_text,
-        FontId::proportional(11.0),
-        Color32::WHITE,
-    );
+    let galley = painter.layout_no_wrap(status_text, FontId::proportional(11.0), Color32::WHITE);
     let badge_rect = Rect::from_min_size(
         badge_pos,
         Vec2::new(galley.size().x + 22.0, galley.size().y + 6.0),
@@ -425,7 +418,10 @@ fn paint_preview_overlay_badges(painter: &egui::Painter, rect: Rect, tile: &TabW
     if tile.tab.via_gateway {
         right_tags.push("GW");
     }
-    if matches!(tile.tab.host.transport, TransportKind::HyperVVmConnect { .. }) {
+    if matches!(
+        tile.tab.host.transport,
+        TransportKind::HyperVVmConnect { .. }
+    ) {
         right_tags.push("HV");
     }
     if !tile.is_live_session && matches!(tile.tab.status, TabStatus::Live { .. }) {

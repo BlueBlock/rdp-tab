@@ -102,7 +102,7 @@ flowchart LR
 - [x] **Slice 2 — Single & Multi-Tab Live RDP Sessions:** Wire `ironrdp-client` (`rustls` + `native-sspi` on Windows, `parallel-graphics`, Media Foundation H.264 on Windows / OpenH264 elsewhere), multi-tab lifecycle, Quick Connect, interactive auth + OS credential store, TLS TOFU trust prompt, keyboard/mouse/cursor forwarding, and debounced dynamic resize.
 - [x] **Slice 3 — Host Sidebar, `.rdp` Import & Tab Wall:** `hosts.toml` tree/groups, read-only `.rdp` folder watcher, `Ctrl+K` quick-switcher, live GPU **Tab Wall** grid, per-tab fullscreen + floating mini-bar, and smart keyboard grab chords.
 - [ ] **Slice 4 — Multi-Tab Channels & Windows Hyper-V VMConnect:** Active-tab clipboard & audio arbiter, per-tab mute/clipboard toggles, live `rdpdr` folder sharing, RD Gateway (`MS-TSGU`), auto-reconnect UX, and Windows Hyper-V `vmconnect` tabs.
-- [ ] **Slice 5 — Packaging, Cross-Platform CI & Polish:** GitHub Actions CI (`windows-latest`, `macos-latest`, `ubuntu-latest`), CodeQL + `zizmor`, release packaging (portable ZIP + WiX MSI on Windows, `.app`/DMG on macOS, tarball/AppImage on Linux) with `SHA256SUMS` + SLSA provenance, and automated Windows/Web visual verification gallery.
+- [x] **Slice 5 — Packaging, Cross-Platform CI & Polish:** GitHub Actions CI (`windows-latest`, `macos-latest`, `ubuntu-latest`), CodeQL (`build-mode: none`), `zizmor` pedantic workflow audit, OpenSSF Scorecard, Dependabot, and cross-platform release packaging (portable ZIP + WiX 7 MSI with Windows Defender gate on Windows, `.app`/DMG/`.tar.gz` on macOS, tarball + `.desktop`/AppStream metainfo on Linux x86_64 & ARM64) with `SHA256SUMS` + SLSA provenance (`actions/attest-build-provenance`).
 
 ---
 

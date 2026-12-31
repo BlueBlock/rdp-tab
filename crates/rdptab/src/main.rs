@@ -132,8 +132,8 @@ fn launch_or_exit(opts: GuiLaunchOptions) -> ExitCode {
 fn run_doctor(as_json: bool) -> ExitCode {
     let platform = probe_platform();
     let gpu = probe_gpu();
-    let healthy = gpu.as_ref().is_some_and(|g| g.preferred_backend_active)
-        && platform.h264_decoder_available;
+    let healthy =
+        gpu.as_ref().is_some_and(|g| g.preferred_backend_active) && platform.h264_decoder_available;
     let status = if healthy {
         "ok"
     } else if gpu.is_some() {

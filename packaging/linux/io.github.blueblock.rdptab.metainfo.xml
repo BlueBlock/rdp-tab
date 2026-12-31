@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.blueblock.rdptab</id>
+  <name>RDPTab</name>
+  <summary>Fast, native, cross-platform tabbed RDP client powered by IronRDP</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <description>
+    <p>
+      RDPTab is a lightweight native tabbed Remote Desktop client written in Rust and
+      powered by IronRDP, featuring zero-swizzle GPU dirty-rect rendering, live Tab Wall
+      thumbnails, active-tab clipboard and audio arbitration, read-only .rdp folder watch,
+      explicit opt-in folder sharing, and strict TLS TOFU certificate pinning.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.blueblock.rdptab.desktop</launchable>
+  <url type="homepage">https://github.com/BlueBlock/rdp-tab</url>
+  <url type="bugtracker">https://github.com/BlueBlock/rdp-tab/issues</url>
+  <developer id="io.github.blueblock">
+    <name>BlueBlock</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+</component>

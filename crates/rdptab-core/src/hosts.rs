@@ -273,10 +273,8 @@ impl HostLibrary {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("hosts.toml");
-        let tmp_path = path.with_file_name(format!(
-            ".{file_name}.{}.{seq}.tmp",
-            std::process::id()
-        ));
+        let tmp_path =
+            path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
         let write_result = (|| -> std::io::Result<()> {
             let mut file = std::fs::File::create(&tmp_path)?;
