@@ -12,6 +12,20 @@ updates:
     open-pull-requests-limit: 8
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      # Roll routine minor/patch Cargo updates into one weekly PR (auto-merged once CI passes),
+      # keeping major updates and fast-moving UI/GPU/Win32 bindings separate for manual review.
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "egui*"
+          - "wgpu*"
+          - "winit*"
+          - "windows*"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -25,3 +39,11 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(ci)"
+    groups:
+      # Roll minor/patch SHA-pin refreshes into one weekly PR; major action bumps stay individual.
+      github-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
