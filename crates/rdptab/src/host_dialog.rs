@@ -493,14 +493,14 @@ impl HostEditorDialogState {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                                     for vm in &hyperv.vms {
-                                        let label =
-                                            format!("{} ({})", vm.name, vm.state.label());
-                                        let selected = self
-                                            .vm_id
-                                            .trim()
-                                            .eq_ignore_ascii_case(&vm.vm_id);
+                                        let label = format!("{} ({})", vm.name, vm.state.label());
+                                        let selected =
+                                            self.vm_id.trim().eq_ignore_ascii_case(&vm.vm_id);
                                         if ui
-                                            .selectable_label(selected, RichText::new(label).small())
+                                            .selectable_label(
+                                                selected,
+                                                RichText::new(label).small(),
+                                            )
                                             .on_hover_text(&vm.vm_id)
                                             .clicked()
                                         {

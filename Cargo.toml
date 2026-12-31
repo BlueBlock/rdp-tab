@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 rust-version = "1.95"
 authors = ["BlueBlock <476010+BlueBlock@users.noreply.github.com>"]
@@ -27,19 +27,22 @@ clap = { version = "4.6", features = ["derive"] }
 egui = { version = "0.38", features = ["default_fonts"] }
 egui-wgpu = "0.38"
 egui-winit = "0.38"
-ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0", default-features = false }
-ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-graphics = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-input = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-rdpdr = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0" }
-ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "a0d1161d035d53c4cd5a54f8b87569394e86f5c0", default-features = false }
+# Temporary combined pin of upstream Devolutions/IronRDP PRs #2982 (rdpsnd software volume)
+# and #2983 (cliprdr sync policy) on BlueBlock/IronRDP branch `rdptab/v0.1-channels`.
+# Switch back to `https://github.com/Devolutions/IronRDP` once both PRs merge upstream.
+ironrdp-client = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341", default-features = false }
+ironrdp-cliprdr = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-cliprdr-native = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-connector = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-core = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-graphics = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-input = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-pdu = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-rdpdr = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-rdpdr-native = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-session = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-svc = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341" }
+ironrdp-tls = { git = "https://github.com/BlueBlock/IronRDP", rev = "6fa57fb7cca6773f6d61b437b6f2877c2512a341", default-features = false }
 pollster = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -112,8 +112,12 @@ impl ClipboardDirection {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Bidirectional => "Bidirectional (local <-> remote)",
-            Self::LocalToRemote => "Local -> Remote only (blocks remote from overwriting local clipboard)",
-            Self::RemoteToLocal => "Remote -> Local only (blocks local clipboard from leaking to remote)",
+            Self::LocalToRemote => {
+                "Local -> Remote only (blocks remote from overwriting local clipboard)"
+            }
+            Self::RemoteToLocal => {
+                "Remote -> Local only (blocks local clipboard from leaking to remote)"
+            }
         }
     }
 }
@@ -520,7 +524,10 @@ mod tests {
 
     #[test]
     fn audio_policy_cycles_through_all_modes() {
-        assert_eq!(AudioPolicy::ActiveTabOnly.cycle(), AudioPolicy::AllUnmutedTabs);
+        assert_eq!(
+            AudioPolicy::ActiveTabOnly.cycle(),
+            AudioPolicy::AllUnmutedTabs
+        );
         assert_eq!(AudioPolicy::AllUnmutedTabs.cycle(), AudioPolicy::Muted);
         assert_eq!(AudioPolicy::Muted.cycle(), AudioPolicy::ActiveTabOnly);
     }
@@ -532,16 +539,25 @@ mod tests {
         let t2 = ws.open_tab(sample_host("win-02.example.invalid"));
 
         assert_eq!(ws.tab_clipboard_policy(t1), TabClipboardPolicy::Disabled);
-        assert_eq!(ws.tab_clipboard_policy(t2), TabClipboardPolicy::Bidirectional);
+        assert_eq!(
+            ws.tab_clipboard_policy(t2),
+            TabClipboardPolicy::Bidirectional
+        );
 
         ws.tab_mut(t2).unwrap().clipboard_direction = ClipboardDirection::LocalToRemote;
-        assert_eq!(ws.tab_clipboard_policy(t2), TabClipboardPolicy::LocalToRemote);
+        assert_eq!(
+            ws.tab_clipboard_policy(t2),
+            TabClipboardPolicy::LocalToRemote
+        );
         assert!(ws.tab_clipboard_policy(t2).allows_local_to_remote());
         assert!(!ws.tab_clipboard_policy(t2).allows_remote_to_local());
 
         // Switching to t1 immediately disables t2 and enables t1.
         assert!(ws.activate(t1));
-        assert_eq!(ws.tab_clipboard_policy(t1), TabClipboardPolicy::Bidirectional);
+        assert_eq!(
+            ws.tab_clipboard_policy(t1),
+            TabClipboardPolicy::Bidirectional
+        );
         assert_eq!(ws.tab_clipboard_policy(t2), TabClipboardPolicy::Disabled);
 
         // Global disable gates all tabs.

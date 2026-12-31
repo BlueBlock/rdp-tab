@@ -788,9 +788,11 @@ fn render_hyperv_section(
 
             if hyperv.last_queried_host.is_none() {
                 ui.label(
-                    RichText::new("Click Scan to discover local or remote Hyper-V VMs (port 2179).")
-                        .small()
-                        .weak(),
+                    RichText::new(
+                        "Click Scan to discover local or remote Hyper-V VMs (port 2179).",
+                    )
+                    .small()
+                    .weak(),
                 );
                 return;
             }
@@ -871,9 +873,8 @@ fn render_hyperv_vm_row(ui: &mut egui::Ui, vm: &HyperVVmInfo, actions: &mut Side
                         .on_hover_text("Save this Hyper-V VM into hosts.toml")
                         .clicked()
                     {
-                        actions.open_add_host = Some(AddHostRequest::Prefilled(Box::new(
-                            vm_to_host_entry(vm),
-                        )));
+                        actions.open_add_host =
+                            Some(AddHostRequest::Prefilled(Box::new(vm_to_host_entry(vm))));
                     }
                 });
             });

@@ -11,8 +11,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackendFactory};
 use ironrdp_client::rdp::RdpInputSender;
+use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackendFactory};
 pub use ironrdp_cliprdr_native::ClipboardSyncPolicy;
 use rdptab_core::TabClipboardPolicy;
 use thiserror::Error;
@@ -68,7 +68,8 @@ impl ClipboardProxySlot {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let queued = match std::mem::replace(&mut *guard, ProxySlotState::Attached(sender.clone())) {
+        let queued = match std::mem::replace(&mut *guard, ProxySlotState::Attached(sender.clone()))
+        {
             ProxySlotState::Pending(q) => Some(q),
             ProxySlotState::Closed => {
                 // Already closed before attach; stay closed so no late messages enqueue.
@@ -160,7 +161,10 @@ impl ClipboardAttachment {
     pub(crate) fn bind_and_into_parts(
         self,
         input_sender: &RdpInputSender,
-    ) -> (Box<dyn CliprdrBackendFactory + Send>, Option<ClipboardProxySlot>) {
+    ) -> (
+        Box<dyn CliprdrBackendFactory + Send>,
+        Option<ClipboardProxySlot>,
+    ) {
         if let Some(slot) = &self.proxy_slot {
             slot.attach(input_sender);
         }
@@ -233,11 +237,9 @@ impl TabClipboard {
 
         #[cfg(windows)]
         let (inner, factory) = {
-            let win_cb = ironrdp_cliprdr_native::WinClipboard::with_file_transfer(
-                proxy_slot.clone(),
-                true,
-            )
-            .map_err(|err| ClipboardInitError::Os(err.to_string()))?;
+            let win_cb =
+                ironrdp_cliprdr_native::WinClipboard::with_file_transfer(proxy_slot.clone(), true)
+                    .map_err(|err| ClipboardInitError::Os(err.to_string()))?;
             // Apply initial policy immediately so background or disabled tabs never open
             // the OS clipboard during connection setup.
             win_cb.set_sync_policy(native_policy);
@@ -504,15 +506,24 @@ mod tests {
 
         fn sync_local_clipboard(&mut self) {
             self.sync_calls += 1;
-            self.log.lock().unwrap().push(format!("{}:sync_local", self.name));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{}:sync_local", self.name));
         }
     }
 
     #[test]
     fn switching_tabs_disables_old_before_enabling_new_and_pushes_local_clipboard() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut tab_a = MockBridge::new("A", ClipboardSyncPolicy::Bidirectional, false, Arc::clone(&log));
-        let mut tab_b = MockBridge::new("B", ClipboardSyncPolicy::Disabled, false, Arc::clone(&log));
+        let mut tab_a = MockBridge::new(
+            "A",
+            ClipboardSyncPolicy::Bidirectional,
+            false,
+            Arc::clone(&log),
+        );
+        let mut tab_b =
+            MockBridge::new("B", ClipboardSyncPolicy::Disabled, false, Arc::clone(&log));
 
         // Switch active focus from A -> B while local Notepad owns the OS clipboard.
         let pushed = arbitrate_tab_clipboards(&mut [
@@ -540,8 +551,14 @@ mod tests {
     #[test]
     fn switching_tabs_blocks_remote_a_to_remote_b_leak_when_tab_a_owns_os_clipboard() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut tab_a = MockBridge::new("A", ClipboardSyncPolicy::Bidirectional, true, Arc::clone(&log));
-        let mut tab_b = MockBridge::new("B", ClipboardSyncPolicy::Disabled, false, Arc::clone(&log));
+        let mut tab_a = MockBridge::new(
+            "A",
+            ClipboardSyncPolicy::Bidirectional,
+            true,
+            Arc::clone(&log),
+        );
+        let mut tab_b =
+            MockBridge::new("B", ClipboardSyncPolicy::Disabled, false, Arc::clone(&log));
 
         // Remote A copied onto the local OS clipboard (`tab_a.owns_os == true`).
         // Switching to Tab B disables A, constrains B to `RemoteToLocal` while A owns the OS
@@ -572,19 +589,22 @@ mod tests {
     #[test]
     fn directional_upgrade_from_remote_to_local_triggers_local_push_when_safe() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut tab_a = MockBridge::new("A", ClipboardSyncPolicy::RemoteToLocal, false, Arc::clone(&log));
+        let mut tab_a = MockBridge::new(
+            "A",
+            ClipboardSyncPolicy::RemoteToLocal,
+            false,
+            Arc::clone(&log),
+        );
 
-        let pushed = arbitrate_tab_clipboards(&mut [
-            (ClipboardSyncPolicy::LocalToRemote, &mut tab_a),
-        ]);
+        let pushed =
+            arbitrate_tab_clipboards(&mut [(ClipboardSyncPolicy::LocalToRemote, &mut tab_a)]);
         assert_eq!(pushed, 1);
         assert_eq!(tab_a.policy, ClipboardSyncPolicy::LocalToRemote);
         assert_eq!(tab_a.sync_calls, 1);
 
         // Idempotent re-arbitration does NOT re-push redundantly.
-        let pushed_again = arbitrate_tab_clipboards(&mut [
-            (ClipboardSyncPolicy::LocalToRemote, &mut tab_a),
-        ]);
+        let pushed_again =
+            arbitrate_tab_clipboards(&mut [(ClipboardSyncPolicy::LocalToRemote, &mut tab_a)]);
         assert_eq!(pushed_again, 0);
         assert_eq!(tab_a.sync_calls, 1);
     }

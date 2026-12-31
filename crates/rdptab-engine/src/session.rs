@@ -339,10 +339,9 @@ impl SessionHandle {
         device_id: u32,
     ) -> Result<SharedFolderEntry, FolderShareError> {
         match &self.inner {
-            SessionHandleInner::Live(live) => {
-                live.folder_shares
-                    .remove_folder(device_id, Some(&live.input_sender))
-            }
+            SessionHandleInner::Live(live) => live
+                .folder_shares
+                .remove_folder(device_id, Some(&live.input_sender)),
             SessionHandleInner::Demo { folder_shares, .. } => {
                 folder_shares.remove_folder(device_id, None)
             }
@@ -588,8 +587,11 @@ pub fn spawn_live_session(
         None
     };
 
-    let (folder_shares, folder_warnings) =
-        FolderShareController::from_host_folders(&connect.host.shared_folders, wake_ui.clone(), false);
+    let (folder_shares, folder_warnings) = FolderShareController::from_host_folders(
+        &connect.host.shared_folders,
+        wake_ui.clone(),
+        false,
+    );
     for warning in folder_warnings {
         warn!(tab_id = tab_id.0, "{warning}");
     }
@@ -1081,10 +1083,7 @@ mod tests {
         assert_eq!(built.connector().desktop_size.height, 769);
         assert!(built.connector().support_dyn_vc_gfx_protocol);
         assert_eq!(built.channels().audio.volume_mode, VolumeMode::Software);
-        assert!(matches!(
-            built.channels().clipboard,
-            ClipboardType::Disable
-        ));
+        assert!(matches!(built.channels().clipboard, ClipboardType::Disable));
     }
 
     #[test]

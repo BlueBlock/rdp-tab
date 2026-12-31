@@ -112,10 +112,7 @@ pub struct FolderShareController {
 
 impl fmt::Debug for FolderShareController {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self
-            .registry
-            .lock()
-            .map_or(0, |guard| guard.entries.len());
+        let count = self.registry.lock().map_or(0, |guard| guard.entries.len());
         f.debug_struct("FolderShareController")
             .field("shared_count", &count)
             .finish_non_exhaustive()
@@ -344,7 +341,10 @@ struct DynamicFolderRdpdrBackend {
 impl fmt::Debug for DynamicFolderRdpdrBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DynamicFolderRdpdrBackend")
-            .field("active_device_ids", &self.active_backends.keys().collect::<Vec<_>>())
+            .field(
+                "active_device_ids",
+                &self.active_backends.keys().collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -434,7 +434,11 @@ impl RdpdrBackend for DynamicFolderRdpdrBackend {
             debug!(device_id, "RDPDR shared folder mounted by server");
             self.update_entry_status(device_id, SharedFolderStatus::Mounted);
         } else {
-            warn!(device_id, ?code, "Server rejected RDPDR shared folder announcement");
+            warn!(
+                device_id,
+                ?code,
+                "Server rejected RDPDR shared folder announcement"
+            );
             self.active_backends.remove(&device_id);
             self.update_entry_status(device_id, SharedFolderStatus::Rejected(format!("{code:?}")));
         }
@@ -446,7 +450,9 @@ impl RdpdrBackend for DynamicFolderRdpdrBackend {
         _req: DeviceControlRequest<ScardIoCtlCode>,
         _call: ScardCall,
     ) -> PduResult<Vec<SvcMessage>> {
-        Err(pdu_other_err!("smartcard redirection is disabled in RDPTab"))
+        Err(pdu_other_err!(
+            "smartcard redirection is disabled in RDPTab"
+        ))
     }
 
     fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
@@ -746,7 +752,10 @@ pub fn derive_share_name<S: std::hash::BuildHasher>(
         .chars()
         .map(|ch| {
             if ch.is_control()
-                || matches!(ch, '\0' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || matches!(
+                    ch,
+                    '\0' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
             {
                 '_'
             } else {
@@ -832,11 +841,8 @@ mod tests {
         let dir_b = unique_temp_dir("beta");
         let missing = dir_a.join("does-not-exist-xyz");
 
-        let (controller, warnings) = FolderShareController::from_host_folders(
-            &[dir_a.clone(), missing],
-            None,
-            false,
-        );
+        let (controller, warnings) =
+            FolderShareController::from_host_folders(&[dir_a.clone(), missing], None, false);
         assert_eq!(warnings.len(), 1);
         assert_eq!(controller.count(), 1);
 

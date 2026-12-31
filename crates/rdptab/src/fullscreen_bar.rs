@@ -304,7 +304,11 @@ fn render_fullscreen_clipboard_toggle(
             .small()
             .color(Color32::from_rgb(252, 165, 165))
     } else {
-        RichText::new(format!("Clip {}", active_tab.clipboard_direction.short_label())).small()
+        RichText::new(format!(
+            "Clip {}",
+            active_tab.clipboard_direction.short_label()
+        ))
+        .small()
     };
     if ui
         .selectable_label(disabled, clip_text)

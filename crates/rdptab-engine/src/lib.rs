@@ -20,8 +20,6 @@ pub use clipboard::{
     ClipboardSyncPolicy, TabClipboard, arbitrate_tab_clipboards, to_native_sync_policy,
 };
 pub use demo::spawn_demo_session;
-pub use ironrdp_client::audio::VolumeMode;
-pub use ironrdp_client::rdp::CliprdrBackendFactory;
 pub use frame::{
     AutoReconnectResponder, DesktopFrameUpdate, DirtyRect, PointerBitmap, RemotePointer,
     SessionCommand, SessionEvent,
@@ -30,6 +28,7 @@ pub use input::{
     InputOp, MouseButton, MousePosition, SCANCODE_DELETE, SCANCODE_LALT, SCANCODE_LCTRL, Scancode,
     TabInputState, WheelRotations,
 };
+pub use ironrdp_client::audio::VolumeMode;
 pub use ironrdp_client::rdp::CliprdrBackendFactory;
 pub use rdpdr::{
     FIRST_FOLDER_DEVICE_ID, FolderShareController, FolderShareError, MAX_SHARED_FOLDERS,

@@ -44,9 +44,7 @@ use winit::window::{
 };
 
 use crate::dialogs::{AuthDialogOutcome, AuthDialogState, TlsDialogState};
-use crate::folders_popover::{
-    FoldersPopoverActions, FoldersPopoverState, render_folders_popover,
-};
+use crate::folders_popover::{FoldersPopoverActions, FoldersPopoverState, render_folders_popover};
 use crate::fullscreen_bar::{
     FullscreenBarActions, FullscreenMiniBarState, render_fullscreen_mini_bar,
 };
@@ -2032,7 +2030,9 @@ impl RdpTabApp {
                     PendingReconnectView {
                         attempt: p.attempt,
                         max_attempts: p.max_attempts,
-                        remaining_secs: rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0)),
+                        remaining_secs: rem
+                            .as_secs()
+                            .saturating_add(u64::from(rem.subsec_nanos() > 0)),
                     }
                 }),
                 shared_folders: rt
@@ -2602,7 +2602,8 @@ fn render_tab_strip_pill(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.0, dot_color);
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 4.0, dot_color);
                 if ui
                     .add(
                         egui::Label::new(RichText::new(&tab.host.name).color(Color32::WHITE))
@@ -2636,12 +2637,10 @@ fn render_tab_strip_pill(
                             .small()
                             .color(Color32::from_rgb(103, 232, 249)),
                     )
-                    .on_hover_text(
-                        tab.host
-                            .gateway
-                            .as_deref()
-                            .map_or_else(|| "Via RD Gateway".to_owned(), |g| format!("Via RD Gateway: {g}")),
-                    );
+                    .on_hover_text(tab.host.gateway.as_deref().map_or_else(
+                        || "Via RD Gateway".to_owned(),
+                        |g| format!("Via RD Gateway: {g}"),
+                    ));
                 }
                 if matches!(tab.host.transport, TransportKind::HyperVVmConnect { .. }) {
                     ui.label(
@@ -2657,7 +2656,9 @@ fn render_tab_strip_pill(
                             .small()
                             .color(Color32::from_rgb(251, 191, 36)),
                     )
-                    .on_hover_text(format!("{shared_folder_count} local folder(s) shared via RDPDR"));
+                    .on_hover_text(format!(
+                        "{shared_folder_count} local folder(s) shared via RDPDR"
+                    ));
                 }
                 if tab.host.clipboard && !tab.clipboard_enabled {
                     ui.label(

@@ -88,7 +88,9 @@ pub enum HyperVDiscoveryError {
     #[error("Hyper-V is not enabled or installed on `{0}`")]
     HyperVNotInstalled(String),
     /// Current Windows user lacks permission to query Hyper-V (add user to Hyper-V Administrators).
-    #[error("access denied querying Hyper-V on `{0}` (requires Hyper-V Administrators or elevation)")]
+    #[error(
+        "access denied querying Hyper-V on `{0}` (requires Hyper-V Administrators or elevation)"
+    )]
     AccessDenied(String),
     /// WMI / COM query failed for another reason.
     #[error("Hyper-V WMI query failed on `{host}`: {detail}")]
@@ -231,10 +233,9 @@ mod win_wmi {
         let namespace = BSTR::from(wmi_virtualization_namespace(host));
         let empty = BSTR::new();
         // SAFETY: Valid BSTR pointers and COM interface on initialized thread.
-        let services = unsafe {
-            locator.ConnectServer(&namespace, &empty, &empty, &empty, 0, &empty, None)
-        }
-        .map_err(|err| map_wmi_error(host, &err))?;
+        let services =
+            unsafe { locator.ConnectServer(&namespace, &empty, &empty, &empty, 0, &empty, None) }
+                .map_err(|err| map_wmi_error(host, &err))?;
 
         // SAFETY: Configures standard Windows NTLM/Negotiate impersonation blanket on the WMI proxy.
         let _ = unsafe {
@@ -354,7 +355,10 @@ mod tests {
         assert_eq!(normalize_hyperv_host(None).unwrap(), "localhost");
         assert_eq!(normalize_hyperv_host(Some("  ")).unwrap(), "localhost");
         assert_eq!(normalize_hyperv_host(Some(".")).unwrap(), "localhost");
-        assert_eq!(normalize_hyperv_host(Some("LOCALHOST")).unwrap(), "localhost");
+        assert_eq!(
+            normalize_hyperv_host(Some("LOCALHOST")).unwrap(),
+            "localhost"
+        );
         assert_eq!(
             normalize_hyperv_host(Some("hv-node-01.lab.local")).unwrap(),
             "hv-node-01.lab.local"
@@ -379,8 +383,14 @@ mod tests {
     fn maps_hyperv_enabled_states_and_sorts_running_first() {
         assert_eq!(HyperVVmState::from_enabled_state(2), HyperVVmState::Running);
         assert_eq!(HyperVVmState::from_enabled_state(3), HyperVVmState::Off);
-        assert_eq!(HyperVVmState::from_enabled_state(32768), HyperVVmState::Paused);
-        assert_eq!(HyperVVmState::from_enabled_state(32769), HyperVVmState::Saved);
+        assert_eq!(
+            HyperVVmState::from_enabled_state(32768),
+            HyperVVmState::Paused
+        );
+        assert_eq!(
+            HyperVVmState::from_enabled_state(32769),
+            HyperVVmState::Saved
+        );
 
         let mut vms = vec![
             HyperVVmInfo {
