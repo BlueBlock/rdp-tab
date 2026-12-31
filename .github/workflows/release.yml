@@ -13,8 +13,13 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   build-release:
@@ -71,11 +76,15 @@ jobs:
             sudo apt-get install -y --no-install-recommends nasm
           fi
 
-      - name: Install Rust toolchain (clean release build, no cache)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
+      - name: Configure stable Rust toolchain (clean release build, no cache)
+        env:
+          TARGET: ${{ matrix.target }}
+          RUSTUP_PERMIT_COPY_RENAME: "1"
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --target "${TARGET}"
+          rustup default stable
+          rustc --version --verbose
 
       - name: Install WiX CLI on Windows
         if: runner.os == 'Windows'
@@ -85,6 +94,7 @@ jobs:
           $toolsDir = Join-Path $HOME '.dotnet\tools'
           Add-Content -Path $env:GITHUB_PATH -Value $toolsDir
           $env:PATH = "$toolsDir;$env:PATH"
+          wix eula accept wix7
           wix --version
 
       - name: Build release binary
@@ -151,9 +161,9 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write # Create GitHub Release and upload packaged binaries
+      id-token: write # Mint OIDC token for Sigstore/SLSA build provenance attestation
+      attestations: write # Persist SLSA provenance attestations on release artifacts
     steps:
       - name: Download all platform artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

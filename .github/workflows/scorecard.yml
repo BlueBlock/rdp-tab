@@ -10,13 +10,17 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: scorecard-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   analysis:
     name: Scorecard Analysis
     runs-on: ubuntu-latest
     permissions:
-      security-events: write
-      id-token: write
+      security-events: write # Upload OpenSSF Scorecard SARIF to GitHub Code Scanning
+      id-token: write # Mint OIDC token for publishing public Scorecard results
       contents: read
       actions: read
     steps:
