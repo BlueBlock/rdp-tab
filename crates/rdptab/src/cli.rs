@@ -40,6 +40,21 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// On-demand check for GitHub Releases updates and opt-in SHA-256 verified Windows MSI upgrade.
+    Update {
+        /// Download, SHA-256 verify, and launch the Windows MSI installer (Windows only).
+        #[arg(long)]
+        install: bool,
+        /// Include pre-release builds (enabled automatically when running a pre-release build).
+        #[arg(long)]
+        prerelease: bool,
+        /// With `--install`, verify release metadata and `SHA256SUMS` without downloading or running `msiexec`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Launch GUI with synthetic multi-tab dirty-rect GPU demo sessions (offline GPU verification).
     Demo {
         /// Number of synthetic dirty-rect tabs to open on startup.
@@ -90,6 +105,28 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Open { files }) if files == vec![PathBuf::from("a.rdp"), PathBuf::from("b.rdp")]
+        ));
+    }
+
+    #[test]
+    fn update_subcommand_parses_flags() {
+        let cli = Cli::try_parse_from([
+            "rdptab",
+            "update",
+            "--install",
+            "--prerelease",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("`rdptab update` flags parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                install: true,
+                prerelease: true,
+                dry_run: true,
+                json: true,
+            })
         ));
     }
 }

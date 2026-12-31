@@ -57,6 +57,7 @@ use crate::keymap::{
 use crate::sidebar::{SidebarActions, SidebarState, render_sidebar};
 use crate::switcher_ui::{QuickSwitcherAction, QuickSwitcherState};
 use crate::tab_wall::{TabWallActions, TabWallState, TabWallTileMeta, render_tab_wall};
+use crate::update_dialog::{UpdateDialogOutcome, UpdateDialogState};
 use crate::watcher::{RdpFolderWatcher, RdpWatchSnapshot};
 
 /// Startup options passed from the CLI to the GUI shell.
@@ -360,6 +361,7 @@ struct RdpTabApp {
     tls_queue: VecDeque<TlsDialogState>,
     host_dialog: Option<HostEditorDialogState>,
     quick_switcher: Option<QuickSwitcherState>,
+    update_dialog: Option<UpdateDialogState>,
     folders_popover: FoldersPopoverState,
     hyperv_state: HyperVDiscoveryState,
     tab_wall_state: TabWallState,
@@ -454,6 +456,7 @@ impl RdpTabApp {
             tls_queue: VecDeque::new(),
             host_dialog: None,
             quick_switcher: None,
+            update_dialog: None,
             folders_popover: FoldersPopoverState::default(),
             hyperv_state: HyperVDiscoveryState::default(),
             tab_wall_state: TabWallState::default(),
@@ -471,6 +474,7 @@ impl RdpTabApp {
             || self.tls_dialog.is_some()
             || self.host_dialog.is_some()
             || self.quick_switcher.is_some()
+            || self.update_dialog.is_some()
             || self.folders_popover.open_for_tab.is_some()
     }
 
@@ -1875,6 +1879,13 @@ impl RdpTabApp {
             self.open_quick_switcher();
             needs_redraw = true;
         }
+        if actions.open_update_dialog {
+            self.update_dialog = Some(UpdateDialogState::open_and_check(
+                env!("CARGO_PKG_VERSION"),
+                Arc::clone(&self.wake_cb),
+            ));
+            needs_redraw = true;
+        }
         if actions.cycle_audio_policy {
             self.cycle_audio_policy();
             needs_redraw = true;
@@ -1999,6 +2010,7 @@ impl RdpTabApp {
         let mut host_outcome = None;
         let mut discover_hyperv_host = None;
         let mut switcher_action = None;
+        let mut update_outcome = UpdateDialogOutcome::Open;
         let mut new_draw_rect = None;
         let mut new_avail_rect = None;
 
@@ -2178,6 +2190,9 @@ impl RdpTabApp {
             {
                 switcher_action = switcher.show(root_ui.ctx(), cands);
             }
+            if let Some(upd) = self.update_dialog.as_mut() {
+                update_outcome = upd.show(root_ui.ctx());
+            }
         });
 
         self.active_avail_rect = new_avail_rect;
@@ -2264,6 +2279,19 @@ impl RdpTabApp {
         if let Some(sw_action) = switcher_action {
             self.apply_quick_switcher_action(sw_action);
             redraw = true;
+        }
+        match update_outcome {
+            UpdateDialogOutcome::Open => {}
+            UpdateDialogOutcome::Closed => {
+                self.update_dialog = None;
+                redraw = true;
+            }
+            UpdateDialogOutcome::ExitForInstall => {
+                self.update_dialog = None;
+                self.shutdown_all_sessions();
+                event_loop.exit();
+                return;
+            }
         }
 
         redraw |= self.apply_ui_actions(actions);
@@ -2444,6 +2472,7 @@ struct UiFrameActions {
     toggle_tab_wall: bool,
     toggle_fullscreen: bool,
     open_quick_switcher: bool,
+    open_update_dialog: bool,
     cycle_audio_policy: bool,
     cycle_clipboard_policy: bool,
     toggle_tab_mute: Option<TabId>,
@@ -2517,60 +2546,86 @@ fn render_tab_strip(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("GPU: {backend_label}"))
-                            .small()
-                            .color(Color32::from_rgb(147, 197, 253)),
-                    )
-                    .on_hover_text(adapter_name);
-
-                    let clip_color = match workspace.clipboard_policy {
-                        ClipboardPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
-                        ClipboardPolicy::Disabled => Color32::from_rgb(252, 165, 165),
-                    };
-                    if ui
-                        .small_button(
-                            RichText::new(format!("Clip: {}", workspace.clipboard_policy.label()))
-                                .small()
-                                .color(clip_color),
-                        )
-                        .on_hover_text(
-                            "Toggle global multi-tab clipboard arbitration (Active Tab <-> Disabled). Inactive tabs never open the OS clipboard.",
-                        )
-                        .clicked()
-                    {
-                        actions.cycle_clipboard_policy = true;
-                    }
-
-                    let policy_color = match workspace.audio_policy {
-                        AudioPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
-                        AudioPolicy::AllUnmutedTabs => Color32::from_rgb(110, 231, 183),
-                        AudioPolicy::Muted => Color32::from_rgb(252, 165, 165),
-                    };
-                    if ui
-                        .small_button(
-                            RichText::new(format!("Audio: {}", workspace.audio_policy.label()))
-                                .small()
-                                .color(policy_color),
-                        )
-                        .on_hover_text(
-                            "Cycle multi-tab audio mode (Active Tab -> All Tabs -> Muted). Uses isolated per-tab software volume.",
-                        )
-                        .clicked()
-                    {
-                        actions.cycle_audio_policy = true;
-                    }
-
-                    if workspace.keyboard_grabbed {
-                        ui.label(
-                            RichText::new("GRAB (Ctrl+Alt+Home)")
-                                .small()
-                                .color(Color32::from_rgb(251, 191, 36)),
-                        );
-                    }
+                    render_tab_strip_right_controls(
+                        ui,
+                        workspace,
+                        backend_label,
+                        adapter_name,
+                        actions,
+                    );
                 });
             });
         });
+}
+
+fn render_tab_strip_right_controls(
+    ui: &mut egui::Ui,
+    workspace: &TabWorkspace,
+    backend_label: &str,
+    adapter_name: &str,
+    actions: &mut UiFrameActions,
+) {
+    if ui
+        .small_button("Updates")
+        .on_hover_text(
+            "On-demand check for GitHub Releases updates (never phones home automatically)",
+        )
+        .clicked()
+    {
+        actions.open_update_dialog = true;
+    }
+
+    ui.label(
+        RichText::new(format!("GPU: {backend_label}"))
+            .small()
+            .color(Color32::from_rgb(147, 197, 253)),
+    )
+    .on_hover_text(adapter_name);
+
+    let clip_color = match workspace.clipboard_policy {
+        ClipboardPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
+        ClipboardPolicy::Disabled => Color32::from_rgb(252, 165, 165),
+    };
+    if ui
+        .small_button(
+            RichText::new(format!("Clip: {}", workspace.clipboard_policy.label()))
+                .small()
+                .color(clip_color),
+        )
+        .on_hover_text(
+            "Toggle global multi-tab clipboard arbitration (Active Tab <-> Disabled). Inactive tabs never open the OS clipboard.",
+        )
+        .clicked()
+    {
+        actions.cycle_clipboard_policy = true;
+    }
+
+    let policy_color = match workspace.audio_policy {
+        AudioPolicy::ActiveTabOnly => Color32::from_rgb(147, 197, 253),
+        AudioPolicy::AllUnmutedTabs => Color32::from_rgb(110, 231, 183),
+        AudioPolicy::Muted => Color32::from_rgb(252, 165, 165),
+    };
+    if ui
+        .small_button(
+            RichText::new(format!("Audio: {}", workspace.audio_policy.label()))
+                .small()
+                .color(policy_color),
+        )
+        .on_hover_text(
+            "Cycle multi-tab audio mode (Active Tab -> All Tabs -> Muted). Uses isolated per-tab software volume.",
+        )
+        .clicked()
+    {
+        actions.cycle_audio_policy = true;
+    }
+
+    if workspace.keyboard_grabbed {
+        ui.label(
+            RichText::new("GRAB (Ctrl+Alt+Home)")
+                .small()
+                .color(Color32::from_rgb(251, 191, 36)),
+        );
+    }
 }
 
 fn render_tab_strip_pill(

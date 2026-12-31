@@ -9,6 +9,7 @@ pub mod folder_picker;
 pub mod hyperv;
 pub mod probe;
 pub mod theme;
+pub mod update;
 
 pub use credentials::{
     CredentialError, CredentialStore, SecretCredential, native_credential_store,
@@ -24,3 +25,4 @@ pub use hyperv::{
 };
 pub use probe::{PlatformCapabilities, probe_platform};
 pub use theme::{SystemTheme, apply_native_window_chrome, detect_system_theme};
+pub use update::{check_for_updates, install_update, open_release_url};

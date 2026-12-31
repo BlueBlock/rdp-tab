@@ -4537,6 +4537,7 @@ name = "rdptab-core"
 version = "0.1.0-rc.1"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.27",
  "toml",
 ]
@@ -4585,7 +4586,9 @@ dependencies = [
 name = "rdptab-platform"
 version = "0.1.0-rc.1"
 dependencies = [
+ "rdptab-core",
  "serde",
+ "sha2 0.10.9",
  "thiserror 2.0.27",
  "windows 0.101.0",
  "zeroize",

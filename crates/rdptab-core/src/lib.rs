@@ -10,6 +10,7 @@ pub mod redact;
 pub mod switcher;
 pub mod tabs;
 pub mod trust;
+pub mod update;
 
 pub use hosts::{
     AuthMode, FolderNode, HostEntry, HostLibrary, HostLibraryError, ScaleMode, TransportKind,
@@ -30,4 +31,11 @@ pub use tabs::{
 pub use trust::{
     CertCheck, CertPin, TrustStore, TrustStoreError, format_fingerprint_colons,
     normalize_fingerprint,
+};
+pub use update::{
+    DEFAULT_RELEASES_LATEST_URL, DEFAULT_RELEASES_LIST_URL, DEFAULT_RELEASES_PAGE_URL,
+    InstallUpdateResult, ParsedHttpUrl, SemVer, UpdateCheckResult, UpdateStatusKind,
+    default_feed_url, is_newer_version, normalize_sha256_hex, normalize_version_str,
+    parse_github_releases_payload, parse_semver, parse_sha256sums_for_asset, sanitize_msi_filename,
+    should_include_prereleases, validate_github_download_url, validate_https_url,
 };

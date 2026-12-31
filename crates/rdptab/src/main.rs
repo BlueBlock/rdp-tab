@@ -11,6 +11,7 @@ mod keymap;
 mod sidebar;
 mod switcher_ui;
 mod tab_wall;
+mod update_dialog;
 mod watcher;
 
 use std::path::PathBuf;
@@ -18,13 +19,13 @@ use std::process::ExitCode;
 
 use clap::Parser as _;
 use rdptab_core::{
-    HostEntry, HostLibrary, ImportedRdp, TransportKind, parse_rdp_bytes,
+    HostEntry, HostLibrary, ImportedRdp, TransportKind, UpdateStatusKind, parse_rdp_bytes,
     scan_rdp_directory_recursive,
 };
 use rdptab_gpu::{GpuProbeResult, probe_gpu};
 use rdptab_platform::{
-    HyperVVmInfo, PlatformCapabilities, discover_hyperv_vms, hosts_library_path,
-    normalize_hyperv_host, probe_platform,
+    HyperVVmInfo, PlatformCapabilities, check_for_updates, discover_hyperv_vms, hosts_library_path,
+    install_update, normalize_hyperv_host, probe_platform,
 };
 use serde::Serialize;
 
@@ -62,6 +63,17 @@ fn main() -> ExitCode {
         Some(Commands::Doctor { json }) => run_doctor(json),
         Some(Commands::Hosts { dirs, json }) => run_hosts(&dirs, json),
         Some(Commands::Hyperv { host, json }) => run_hyperv(host.as_deref(), json),
+        Some(Commands::Update {
+            install,
+            prerelease,
+            dry_run,
+            json,
+        }) => run_update(UpdateCliOpts {
+            install,
+            prerelease,
+            dry_run,
+            as_json: json,
+        }),
         Some(Commands::Demo { tabs }) => launch_or_exit(GuiLaunchOptions {
             initial_hosts: Vec::new(),
             demo_tabs: tabs.clamp(1, 12),
@@ -365,4 +377,107 @@ fn run_hyperv(host: Option<&str>, as_json: bool) -> ExitCode {
     }
 
     exit_code
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy)]
+struct UpdateCliOpts {
+    install: bool,
+    prerelease: bool,
+    dry_run: bool,
+    as_json: bool,
+}
+
+fn run_update(opts: UpdateCliOpts) -> ExitCode {
+    let current = env!("CARGO_PKG_VERSION");
+
+    if opts.install {
+        match install_update(current, opts.prerelease, opts.dry_run, false) {
+            Ok(res) => {
+                if opts.as_json {
+                    match serde_json::to_string_pretty(&res) {
+                        Ok(out) => println!("{out}"),
+                        Err(err) => {
+                            eprintln!("error: failed to serialize update install JSON: {err}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    println!("{}", res.message);
+                    if !res.sha256.is_empty() {
+                        println!("  Asset:   {}", res.msi_asset_name);
+                        println!("  SHA-256: {}", res.sha256);
+                    }
+                    if let Some(log) = &res.msi_log_path {
+                        println!("  MSI log: {log}");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                if opts.as_json {
+                    let payload = serde_json::json!({
+                        "status": "error",
+                        "current_version": current,
+                        "dry_run": opts.dry_run,
+                        "error": err,
+                    });
+                    if let Ok(out) = serde_json::to_string_pretty(&payload) {
+                        println!("{out}");
+                    }
+                } else {
+                    eprintln!("error: {err}");
+                }
+                ExitCode::from(2)
+            }
+        }
+    } else {
+        let res = check_for_updates(current, opts.prerelease);
+        if opts.as_json {
+            match serde_json::to_string_pretty(&res) {
+                Ok(out) => println!("{out}"),
+                Err(err) => {
+                    eprintln!("error: failed to serialize update check JSON: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            match res.status {
+                UpdateStatusKind::UpToDate => {
+                    let latest = res.latest_version.as_deref().unwrap_or(current);
+                    println!(
+                        "RDPTab v{} is up to date (latest: v{latest}).",
+                        res.current_version
+                    );
+                }
+                UpdateStatusKind::UpdateAvailable => {
+                    let latest = res.latest_version.as_deref().unwrap_or("?");
+                    let pre_note = if res.is_prerelease {
+                        " (pre-release)"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "Update available: RDPTab v{latest}{pre_note} (installed: v{}).",
+                        res.current_version
+                    );
+                    if let Some(url) = &res.release_url {
+                        println!("  Release: {url}");
+                    }
+                    if res.self_update_supported {
+                        println!("  Upgrade: rdptab update --install");
+                    } else if let Some(reason) = &res.self_update_disabled_reason {
+                        println!("  Note:    {reason}");
+                    }
+                }
+                UpdateStatusKind::Error => {
+                    eprintln!(
+                        "Update check failed: {}",
+                        res.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+            }
+        }
+        ExitCode::from(res.exit_code())
+    }
 }

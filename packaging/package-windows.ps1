@@ -65,6 +65,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "wix build failed with exit code $LASTEXITCODE"
 }
 
+Write-Output "Validating MSI Windows Installer ICE rules..."
+& $wixCmd.Source msi validate $msiPath
+if ($LASTEXITCODE -ne 0) {
+    throw "wix msi validate failed with exit code $LASTEXITCODE"
+}
+
 # 3. Local Windows Defender archive scan (supply-chain malware hygiene gate)
 if (-not $SkipDefenderScan) {
     $mpCmd = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
