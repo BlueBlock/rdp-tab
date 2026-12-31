@@ -736,19 +736,21 @@ pub fn derive_share_name<S: std::hash::BuildHasher>(
     path: &Path,
     used_lower_names: &HashSet<String, S>,
 ) -> String {
-    let raw_base = path
-        .file_name()
-        .map(|os| os.to_string_lossy().into_owned())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            let full = path.to_string_lossy();
-            let bytes = full.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                format!("Drive_{}", char::from(bytes[0]).to_ascii_uppercase())
-            } else {
-                "SharedFolder".to_owned()
-            }
-        });
+    let full = path.to_string_lossy();
+    let trimmed_full = full.trim().trim_end_matches(['/', '\\']);
+    let raw_base = {
+        let bytes = trimmed_full.as_bytes();
+        if trimmed_full.is_empty() {
+            "SharedFolder".to_owned()
+        } else if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            format!("Drive_{}", char::from(bytes[0]).to_ascii_uppercase())
+        } else {
+            trimmed_full
+                .rsplit(['/', '\\'])
+                .find(|seg| !seg.trim().is_empty())
+                .map_or_else(|| "SharedFolder".to_owned(), ToOwned::to_owned)
+        }
+    };
 
     let sanitized: String = raw_base
         .chars()
@@ -823,6 +825,12 @@ mod tests {
 
         let dirty = derive_share_name(Path::new("C:\\Work\\a*b?c<d>"), &used);
         assert_eq!(dirty, "a_b_c_d_");
+
+        let unix = derive_share_name(Path::new("/home/ops/Exports/"), &used);
+        assert_eq!(unix, "Exports-2");
+
+        let unix_root = derive_share_name(Path::new("/"), &used);
+        assert_eq!(unix_root, "SharedFolder");
     }
 
     #[test]
