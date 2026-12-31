@@ -10,6 +10,7 @@ type DiscoveryMessage = (String, Result<Vec<HyperVVmInfo>, String>);
 
 /// Background discovery state for Windows Hyper-V virtual machines.
 #[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct HyperVDiscoveryState {
     /// Target Hyper-V host (`localhost` by default, or a remote Hyper-V server).
     pub host_input: String,
@@ -112,6 +113,7 @@ impl HyperVDiscoveryState {
 
 /// Converts a discovered [`HyperVVmInfo`] into a ready-to-connect [`HostEntry`] using
 /// Windows `VMConnect` on port `2179` with current-user SSPI host authentication.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn vm_to_host_entry(vm: &HyperVVmInfo) -> HostEntry {
     HostEntry {
         id: String::new(),

@@ -495,6 +495,8 @@ enum NativeFolderBackend {
 }
 
 impl NativeFolderBackend {
+    // Windows `RedirectedDrive::new` and `add_drive` can return errors; Unix `NixRdpdrBackend::new` is infallible.
+    #[allow(clippy::unnecessary_wraps)]
     fn open(entry: &SharedFolderEntry, is_restore: bool) -> PduResult<Self> {
         #[cfg(windows)]
         {

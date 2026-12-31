@@ -6,9 +6,13 @@ use std::path::PathBuf;
 
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use rdptab_core::{FolderNode, HostEntry, HostLibrary, ImportedRdp, TransportKind};
-use rdptab_platform::{HyperVVmInfo, HyperVVmState, native_folder_picker_available, pick_folder};
+#[cfg(windows)]
+use rdptab_platform::{HyperVVmInfo, HyperVVmState};
+use rdptab_platform::{native_folder_picker_available, pick_folder};
 
-use crate::hyperv_ui::{HyperVDiscoveryState, vm_to_host_entry};
+use crate::hyperv_ui::HyperVDiscoveryState;
+#[cfg(windows)]
+use crate::hyperv_ui::vm_to_host_entry;
 use crate::watcher::{RdpWatchSnapshot, WatchedFolderState};
 
 /// Mutable UI state owned by the collapsible host sidebar.
