@@ -1,0 +1,16 @@
+[package]
+name = "rdptab-shim"
+description = "Console-subsystem shim (installed as rdptab.com) paired with GUI-subsystem rdptab.exe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rdptab-shim"
+path = "src/main.rs"
+
+[lints]
+workspace = true

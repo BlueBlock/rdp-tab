@@ -37,11 +37,13 @@ rm -rf "${STAGE_DIR}"
 mkdir -p \
   "${STAGE_DIR}/bin" \
   "${STAGE_DIR}/share/applications" \
+  "${STAGE_DIR}/share/icons/hicolor/256x256/apps" \
   "${STAGE_DIR}/share/metainfo"
 
 cp "${BINARY_PATH}" "${STAGE_DIR}/bin/rdptab"
 chmod 0755 "${STAGE_DIR}/bin/rdptab"
 cp "${SCRIPT_DIR}/linux/io.github.blueblock.rdptab.desktop" "${STAGE_DIR}/share/applications/"
+cp "${SCRIPT_DIR}/assets/rdptab-256.png" "${STAGE_DIR}/share/icons/hicolor/256x256/apps/io.github.blueblock.rdptab.png"
 cp "${SCRIPT_DIR}/linux/io.github.blueblock.rdptab.metainfo.xml" "${STAGE_DIR}/share/metainfo/"
 cp "${REPO_ROOT}/README.md" "${REPO_ROOT}/SECURITY.md" "${REPO_ROOT}/LICENSE-MIT" "${REPO_ROOT}/LICENSE-APACHE" \
   "${STAGE_DIR}/"

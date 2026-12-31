@@ -40,7 +40,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::{
-    Cursor, CursorIcon, CustomCursor, Fullscreen, Window, WindowAttributes, WindowId,
+    Cursor, CursorIcon, CustomCursor, Fullscreen, Icon, Window, WindowAttributes, WindowId,
 };
 
 use crate::dialogs::{AuthDialogOutcome, AuthDialogState, TlsDialogState};
@@ -2882,7 +2882,18 @@ fn render_session_toolbar(
 
                 ui.label(RichText::new(meta.tab.host.endpoint()).small().strong());
                 ui.separator();
-                ui.label(RichText::new(status_text).small().weak());
+                let max_status_w = (ui.available_width() - 780.0).max(96.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(max_status_w, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_clip_rect(ui.max_rect());
+                        ui.add(
+                            egui::Label::new(RichText::new(&status_text).small().weak()).truncate(),
+                        )
+                        .on_hover_text(&status_text);
+                    },
+                );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -3140,7 +3151,10 @@ fn render_active_tab_body(
                     RichText::new("Connection Failed").color(Color32::from_rgb(248, 113, 113)),
                 );
                 ui.add_space(6.0);
-                ui.label(RichText::new(error).small());
+                let max_err_w = (ui.available_width() - 64.0).clamp(240.0, 680.0);
+                ui.allocate_ui(Vec2::new(max_err_w, 0.0), |ui| {
+                    ui.add(egui::Label::new(RichText::new(error).small()).wrap());
+                });
                 ui.add_space(10.0);
                 if ui.button("Retry").clicked() {
                     actions.reconnect_tab = Some((active_id, false));
@@ -3307,9 +3321,16 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
         if self.window.is_some() {
             return;
         }
+        let window_icon = Icon::from_rgba(
+            include_bytes!("../../../packaging/assets/rdptab-64.rgba").to_vec(),
+            64,
+            64,
+        )
+        .ok();
         let attrs = WindowAttributes::default()
             .with_title("RDPTab")
-            .with_inner_size(LogicalSize::new(1360.0, 820.0));
+            .with_inner_size(LogicalSize::new(1360.0, 820.0))
+            .with_window_icon(window_icon);
         let Ok(window) = event_loop.create_window(attrs) else {
             tracing::error!("failed to create winit window");
             event_loop.exit();

@@ -4,6 +4,7 @@ Name=RDPTab
 GenericName=Remote Desktop Client
 Comment=Fast, native, tabbed RDP client powered by IronRDP
 Exec=rdptab open %F
+Icon=io.github.blueblock.rdptab
 Terminal=false
 Categories=Network;RemoteAccess;
 MimeType=application/x-rdp;

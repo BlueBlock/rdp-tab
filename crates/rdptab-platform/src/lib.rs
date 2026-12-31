@@ -15,8 +15,8 @@ pub use credentials::{
     CredentialError, CredentialStore, SecretCredential, native_credential_store,
 };
 pub use env::{
-    config_dir, default_username_hint, hosts_library_path, keyboard_layout, known_certs_path,
-    local_computer_name,
+    attach_parent_console, config_dir, default_username_hint, hosts_library_path, keyboard_layout,
+    known_certs_path, local_computer_name,
 };
 pub use folder_picker::{native_folder_picker_available, pick_folder};
 pub use hyperv::{

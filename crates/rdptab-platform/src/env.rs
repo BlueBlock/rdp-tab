@@ -86,6 +86,56 @@ pub fn default_username_hint() -> Option<String> {
     None
 }
 
+/// Attaches a GUI-subsystem Windows executable to its parent console (if any) so CLI
+/// subcommands invoked via `rdptab.com` or an interactive terminal print to stdout/stderr
+/// without ever flashing a console window on Start Menu or Desktop launches.
+///
+/// Any already-redirected standard handles (pipes or files from shell redirection or
+/// `ProcessStartInfo`) are preserved across `AttachConsole` so stdout/stderr capture is
+/// never clobbered.
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+        use windows::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        };
+
+        let is_valid_redirected = |h: HANDLE| -> bool {
+            !h.is_invalid()
+                && h != INVALID_HANDLE_VALUE
+                && unsafe { GetFileType(h) } != FILE_TYPE_UNKNOWN
+        };
+
+        let slots: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        let saved: [Option<HANDLE>; 3] = slots.map(|id| {
+            // SAFETY: Querying standard process handles is always safe.
+            unsafe { GetStdHandle(id) }
+                .ok()
+                .filter(|&h| is_valid_redirected(h))
+        });
+
+        // If every standard handle is already redirected to a valid pipe/file, no console
+        // attachment is needed.
+        if saved.iter().all(Option::is_some) {
+            return;
+        }
+
+        // SAFETY: Best-effort attach to parent console; Explorer launches fail harmlessly.
+        if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok() {
+            for (id, orig) in slots.into_iter().zip(saved) {
+                if let Some(handle) = orig {
+                    // SAFETY: Restoring the original inherited pipe/file handle captured
+                    // immediately prior to `AttachConsole`.
+                    let _ = unsafe { SetStdHandle(id, handle) };
+                }
+            }
+        }
+    }
+}
+
 /// Returns the Windows keyboard layout ID (KLID) of the calling thread, such as `0x0000_0409`
 /// for US English, or `None` on non-Windows platforms.
 pub fn keyboard_layout() -> Option<u32> {

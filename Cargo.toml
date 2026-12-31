@@ -6,10 +6,11 @@ members = [
     "crates/rdptab-gpu",
     "crates/rdptab-engine",
     "crates/rdptab",
+    "crates/rdptab-shim",
 ]
 
 [workspace.package]
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 edition = "2024"
 rust-version = "1.95"
 authors = ["BlueBlock <476010+BlueBlock@users.noreply.github.com>"]

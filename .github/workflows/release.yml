@@ -97,7 +97,15 @@ jobs:
           wix eula accept wix7
           wix --version
 
-      - name: Build release binary
+      - name: Build Windows release binaries (GUI + console shim)
+        if: runner.os == 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: cargo build --release --locked --bin rdptab --bin rdptab-shim --target "${TARGET}"
+
+      - name: Build Unix release binary
+        if: runner.os != 'Windows'
         env:
           TARGET: ${{ matrix.target }}
         shell: bash
@@ -116,6 +124,7 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/package-windows.ps1 `
             -Version $ver `
             -BinaryPath "target/$env:TARGET/release/rdptab.exe" `
+            -ShimPath "target/$env:TARGET/release/rdptab-shim.exe" `
             -OutDir "dist"
 
       - name: Package macOS .app, DMG & tarball

@@ -908,7 +908,7 @@ fn translate_output_event(
                             reason: "Disconnected by user".to_owned(),
                         })
                     } else {
-                        let message = err.to_string();
+                        let message = format_error_chain(&err);
                         warn!(tab_id = tab_id.0, error = %message, "RDP session terminated with error");
                         Some(SessionEvent::Failed {
                             tab_id,
@@ -923,6 +923,24 @@ fn translate_output_event(
     }
 }
 
+/// Formats an error along with its `.source()` chain (deduplicating repeated messages) so
+/// diagnostics surface the underlying protocol/TLS/I/O cause instead of only a top-level wrapper.
+fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![error.to_string()];
+    let mut cur = error.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        if parts.len() >= 4 {
+            break;
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 /// Classifies an `IronRDP` [`ConnectorError`] into a concise message and whether credentials
 /// were rejected (signaling the UI to offer re-prompting or forgetting saved OS credentials).
 pub fn classify_connector_error(error: &ConnectorError) -> (String, bool) {
@@ -933,7 +951,7 @@ pub fn classify_connector_error(error: &ConnectorError) -> (String, bool) {
             | ConnectorErrorKind::Rdstls(_)
             | ConnectorErrorKind::EntraAuth(_)
     );
-    (error.to_string(), auth_error)
+    (format_error_chain(error), auth_error)
 }
 
 /// Returns `true` when `error` is a benign transport EOF/reset caused by a user-initiated close.
@@ -1211,5 +1229,39 @@ mod tests {
             "expected clean Disconnected on immediate cancel, got {terminal:?}"
         );
         drop(accept_thread);
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_causes_without_duplicates() {
+        #[derive(Debug)]
+        struct ChainErr {
+            msg: &'static str,
+            src: Option<Box<dyn std::error::Error + 'static>>,
+        }
+        impl fmt::Display for ChainErr {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for ChainErr {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.src.as_deref()
+            }
+        }
+
+        let err = ChainErr {
+            msg: "[ClientNewLicenseRequest] custom error",
+            src: Some(Box::new(ChainErr {
+                msg: "[ClientNewLicenseRequest] custom error",
+                src: Some(Box::new(ChainErr {
+                    msg: "server license request missing certificate",
+                    src: None,
+                })),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&err),
+            "[ClientNewLicenseRequest] custom error: server license request missing certificate"
+        );
     }
 }

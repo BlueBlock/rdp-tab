@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Entrypoint for the `rdptab` CLI and native GPU tabbed RDP client.
 
 mod app;
@@ -24,8 +26,8 @@ use rdptab_core::{
 };
 use rdptab_gpu::{GpuProbeResult, probe_gpu};
 use rdptab_platform::{
-    HyperVVmInfo, PlatformCapabilities, check_for_updates, discover_hyperv_vms, hosts_library_path,
-    install_update, normalize_hyperv_host, probe_platform,
+    HyperVVmInfo, PlatformCapabilities, attach_parent_console, check_for_updates,
+    discover_hyperv_vms, hosts_library_path, install_update, normalize_hyperv_host, probe_platform,
 };
 use serde::Serialize;
 
@@ -50,6 +52,7 @@ struct HostsReport {
 }
 
 fn main() -> ExitCode {
+    attach_parent_console();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

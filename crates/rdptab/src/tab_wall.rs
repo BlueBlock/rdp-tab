@@ -4,9 +4,7 @@
 //! [`DesktopBlitCallback`] with zero texture copies, adding status badges,
 //! Reconnect / Close actions, and smooth keyboard + mouse navigation.
 
-use egui::{
-    Align2, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
-};
+use egui::{Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rdptab_core::{TabId, TabModel, TabStatus, TransportKind};
 use rdptab_gpu::DesktopBlitCallback;
 
@@ -379,13 +377,14 @@ fn paint_non_live_placeholder(painter: &egui::Painter, rect: Rect, tile: &TabWal
         TabStatus::Failed { error } => (Color32::from_rgb(248, 113, 113), error.as_str()),
         TabStatus::Live { .. } => (Color32::from_rgb(147, 197, 253), "Awaiting first frame…"),
     };
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(13.0),
-        accent,
+    let clipped = painter.with_clip_rect(rect.shrink(10.0));
+    let wrap_w = (rect.width() - 28.0).max(80.0);
+    let galley = clipped.layout(label.to_owned(), FontId::proportional(13.0), accent, wrap_w);
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
     );
+    clipped.galley(text_pos, galley, accent);
 }
 
 fn paint_preview_overlay_badges(painter: &egui::Painter, rect: Rect, tile: &TabWallTileMeta) {

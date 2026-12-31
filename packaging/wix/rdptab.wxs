@@ -6,32 +6,54 @@
       Version="$(var.Version)"
       UpgradeCode="9F3E7A14-4C8B-4B2E-A1D5-7E2C9B6F3A01"
       Scope="perMachine"
+      InstallerVersion="500"
       Compressed="yes">
     <SummaryInformation
         Description="Fast, native, cross-platform tabbed RDP client powered by IronRDP"
         Manufacturer="BlueBlock" />
 
     <MajorUpgrade
+        Schedule="afterInstallValidate"
         DowngradeErrorMessage="A newer version of RDPTab is already installed."
         AllowSameVersionUpgrades="yes" />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
+    <Icon Id="RDPTab.exe" SourceFile="$(var.AssetsDir)\rdptab.ico" />
+    <Property Id="ARPPRODUCTICON" Value="RDPTab.exe" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/BlueBlock/rdp-tab" />
     <Property Id="ARPHELPLINK" Value="https://github.com/BlueBlock/rdp-tab/issues" />
     <Property Id="ARPCOMMENTS" Value="Native Direct3D 12 tabbed RDP and Hyper-V VMConnect client." />
+    <Property Id="ARPNOMODIFY" Value="1" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="RDPTab" />
     </StandardDirectory>
 
-    <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="ApplicationProgramsFolder" Name="RDPTab" />
-    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
 
     <ComponentGroup Id="ProductFiles" Directory="INSTALLFOLDER">
       <Component Id="MainExecutable" Guid="3B1E4C9A-6D2F-4E7B-9A41-2F8C6D1E5B02">
-        <File Id="RdptabExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+        <File Id="RdptabExe" Source="$(var.BinaryPath)" Name="rdptab.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="ConsoleShim" Guid="4D9B7E21-3A6C-4F88-8C52-1E7A4B9D6C05">
+        <File Id="RdptabCom" Source="$(var.ShimPath)" Name="rdptab.com" KeyPath="yes" />
+      </Component>
+
+      <Component Id="AppIconFile" Guid="6E3A9C15-8B4D-42E7-9F13-4A8C2E6B1D06">
+        <File Id="RdptabIco" Source="$(var.AssetsDir)\rdptab.ico" Name="rdptab.ico" KeyPath="yes" />
+      </Component>
+
+      <Component Id="MachinePath" Guid="8F4C1D72-5E9A-4B3C-A628-3D7F9E1C4A07">
+        <RegistryValue
+            Root="HKLM"
+            Key="Software\BlueBlock\RDPTab"
+            Name="InstallPath"
+            Type="string"
+            Value="[INSTALLFOLDER]"
+            KeyPath="yes" />
         <Environment
             Id="PathEnv"
             Name="PATH"
@@ -50,18 +72,47 @@
       </Component>
     </ComponentGroup>
 
-    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="7C4F2A8E-1B9D-4A5C-B3E6-8F2A4D7C9E04">
+    <!-- Top-level Start Menu shortcut with stable AppUserModelID and RDPTab icon -->
+    <Component
+        Id="StartMenuShortcut"
+        Directory="ProgramMenuFolder"
+        Guid="1D6E9B42-8A3F-4C17-9E50-3B7D2F8A6C09">
       <Shortcut
           Id="ApplicationStartMenuShortcut"
           Name="RDPTab"
           Description="Fast native tabbed RDP client"
           Target="[INSTALLFOLDER]rdptab.exe"
-          WorkingDirectory="INSTALLFOLDER" />
-      <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="RDPTab.exe">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="BlueBlock.RDPTab" />
+      </Shortcut>
       <RegistryValue
           Root="HKCU"
           Key="Software\BlueBlock\RDPTab"
-          Name="installed"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+    </Component>
+
+    <!-- Public Desktop shortcut with RDPTab icon -->
+    <Component
+        Id="DesktopShortcut"
+        Directory="DesktopFolder"
+        Guid="2A8E5F3C-9D1B-4C7A-8E45-6B9F2D3A7C08">
+      <Shortcut
+          Id="ApplicationDesktopShortcut"
+          Name="RDPTab"
+          Description="Fast native tabbed RDP client"
+          Target="[INSTALLFOLDER]rdptab.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="RDPTab.exe">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="BlueBlock.RDPTab" />
+      </Shortcut>
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\BlueBlock\RDPTab"
+          Name="DesktopShortcut"
           Type="integer"
           Value="1"
           KeyPath="yes" />
@@ -70,6 +121,7 @@
     <Feature Id="MainFeature" Title="RDPTab" Level="1">
       <ComponentGroupRef Id="ProductFiles" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
     </Feature>
   </Package>
 </Wix>

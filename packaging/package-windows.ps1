@@ -3,6 +3,7 @@ param(
     [string]$Version,
     [Parameter(Mandatory = $true)]
     [string]$BinaryPath,
+    [string]$ShimPath = "",
     [string]$OutDir = "dist",
     [switch]$SkipDefenderScan
 )
@@ -13,6 +14,25 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $resolvedBin = (Resolve-Path $BinaryPath).Path
 if (-not (Test-Path $resolvedBin)) {
     throw "Release binary not found: $BinaryPath"
+}
+
+if ([string]::IsNullOrWhiteSpace($ShimPath)) {
+    $binDir = Split-Path -Parent $resolvedBin
+    $candCom = Join-Path $binDir 'rdptab.com'
+    $candExe = Join-Path $binDir 'rdptab-shim.exe'
+    if (Test-Path $candCom) {
+        $ShimPath = $candCom
+    } elseif (Test-Path $candExe) {
+        $ShimPath = $candExe
+    } else {
+        throw "Console shim binary not found next to $resolvedBin (expected rdptab-shim.exe or rdptab.com). Build with: cargo build --bin rdptab --bin rdptab-shim"
+    }
+}
+$resolvedShim = (Resolve-Path $ShimPath).Path
+$assetsDir = (Resolve-Path (Join-Path $PSScriptRoot 'assets')).Path
+$icoPath = Join-Path $assetsDir 'rdptab.ico'
+if (-not (Test-Path $icoPath)) {
+    throw "Icon asset missing: $icoPath"
 }
 
 $cleanVersion = $Version.TrimStart('v')
@@ -34,6 +54,8 @@ if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
 Copy-Item -Path $resolvedBin -Destination (Join-Path $stageDir 'rdptab.exe')
+Copy-Item -Path $resolvedShim -Destination (Join-Path $stageDir 'rdptab.com')
+Copy-Item -Path $icoPath -Destination (Join-Path $stageDir 'rdptab.ico')
 foreach ($doc in @('README.md', 'SECURITY.md', 'LICENSE-MIT', 'LICENSE-APACHE')) {
     Copy-Item -Path (Join-Path $repoRoot $doc) -Destination (Join-Path $stageDir $doc)
 }
@@ -58,6 +80,8 @@ if (-not $wixCmd) {
     -pdbtype none `
     -d "Version=$msiVersion" `
     -d "BinaryPath=$resolvedBin" `
+    -d "ShimPath=$resolvedShim" `
+    -d "AssetsDir=$assetsDir" `
     -d "RepoRoot=$repoRoot" `
     -o $msiPath `
     $wxsPath

@@ -6,7 +6,7 @@
 [![CodeQL](https://github.com/BlueBlock/rdp-tab/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/BlueBlock/rdp-tab/actions/workflows/codeql.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-> **Status:** V1 Release Candidate (`v0.1.0-rc.1`) — Slices 1–5 complete (native DX12/Metal/Vulkan GPU dirty-rect rendering, live multi-tab IronRDP sessions, `hosts.toml` sidebar & read-only `.rdp` watcher, `Ctrl+K` Quick Switcher, live GPU Tab Wall, borderless fullscreen mini-bar, active-tab audio & clipboard arbitration, dynamic opt-in `rdpdr` folder sharing, native Windows Hyper-V WMI discovery & `vmconnect`, on-demand SHA-256 verified updates, and cross-platform CI/release packaging). See [docs/v1-spec.md](docs/v1-spec.md) for the full design.
+> **Status:** V1 Release Candidate (`v0.1.0-rc.2`) — Slices 1–5 complete (native DX12/Metal/Vulkan GPU dirty-rect rendering, live multi-tab IronRDP sessions, `hosts.toml` sidebar & read-only `.rdp` watcher, `Ctrl+K` Quick Switcher, live GPU Tab Wall, borderless fullscreen mini-bar, active-tab audio & clipboard arbitration, dynamic opt-in `rdpdr` folder sharing, native Windows Hyper-V WMI discovery & `vmconnect`, on-demand SHA-256 verified updates, and cross-platform CI/release packaging). See [docs/v1-spec.md](docs/v1-spec.md) for the full design.
 
 ## Highlights
 
@@ -19,7 +19,7 @@
 
 Official release artifacts are built exclusively in GitHub Actions with `SHA256SUMS` and SLSA build provenance attestations:
 
-- **Windows (`x86_64`):** Install `rdptab-v<ver>-windows-x86_64.msi` (per-machine WiX MSI with Start Menu shortcut & `PATH`, upgrades in place cleanly) or extract `rdptab-v<ver>-windows-x86_64.zip` (portable).
+- **Windows (`x86_64`):** Install `rdptab-v<ver>-windows-x86_64.msi` (per-machine WiX MSI with Start Menu & Desktop shortcuts, custom icon, `rdptab.com` console shim, and `PATH`; upgrades in place cleanly) or extract `rdptab-v<ver>-windows-x86_64.zip` (portable).
 - **macOS (`arm64`):** Open `rdptab-v<ver>-macos-arm64.dmg` (or extract `.tar.gz`) and drag `RDPTab.app` to Applications.
 - **Linux (`x86_64` & `arm64`):** Extract `rdptab-v<ver>-linux-<arch>.tar.gz` (includes `bin/rdptab`, `.desktop`, and AppStream metainfo).
 

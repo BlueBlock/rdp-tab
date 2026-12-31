@@ -4510,7 +4510,7 @@ dependencies = [
 
 [[package]]
 name = "rdptab"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "clap",
  "egui",
@@ -4534,7 +4534,7 @@ dependencies = [
 
 [[package]]
 name = "rdptab-core"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4544,7 +4544,7 @@ dependencies = [
 
 [[package]]
 name = "rdptab-engine"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "ironrdp-client",
  "ironrdp-cliprdr",
@@ -4571,7 +4571,7 @@ dependencies = [
 
 [[package]]
 name = "rdptab-gpu"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "bytemuck",
  "egui",
@@ -4584,7 +4584,7 @@ dependencies = [
 
 [[package]]
 name = "rdptab-platform"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "rdptab-core",
  "serde",
@@ -4593,6 +4593,10 @@ dependencies = [
  "windows 0.101.0",
  "zeroize",
 ]
+
+[[package]]
+name = "rdptab-shim"
+version = "0.1.0-rc.2"
 
 [[package]]
 name = "read-fonts"
