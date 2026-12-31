@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose a new feature, RDP workflow improvement, or platform enhancement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe your RDP workflow and what got in your way (keep hostnames and IPs sanitized).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should the feature behave across tabs, host profiles, or platforms?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional workarounds or other approaches you considered.

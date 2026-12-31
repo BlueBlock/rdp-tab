@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a bug, connection failure, rendering glitch, or crash in RDPTab.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Never attach real passwords, private keys, certificates, internal hostnames, or private IPs.**
+        Replace host addresses with RFC 5737 documentation IPs (`192.0.2.10`, `198.51.100.20`).
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit SHA
+      placeholder: e.g. v0.1.0 or git commit SHA (`rdptab --version`)
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 / 10 (x86_64)
+        - macOS (Apple Silicon)
+        - Linux (Wayland)
+        - Linux (X11)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Remote RDP server
+      placeholder: e.g. Windows 11 Pro 24H2, Windows Server 2022, Hyper-V VMConnect, xrdp
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe expected vs. actual behavior and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Redacted `rdptab doctor --json` output & logs
+      description: Paste `rdptab doctor --json` output and relevant logs with any hostnames/IPs/usernames redacted.
+      render: json
