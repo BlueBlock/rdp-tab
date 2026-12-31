@@ -20,7 +20,7 @@ jobs:
     name: Analyze (Rust)
     runs-on: ubuntu-latest
     permissions:
-      actions: read
+      actions: read # Allow CodeQL action to read workflow metadata
       contents: read
       security-events: write # Upload CodeQL SARIF analysis to GitHub Code Scanning
     steps:

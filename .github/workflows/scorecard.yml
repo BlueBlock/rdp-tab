@@ -22,7 +22,7 @@ jobs:
       security-events: write # Upload OpenSSF Scorecard SARIF to GitHub Code Scanning
       id-token: write # Mint OIDC token for publishing public Scorecard results
       contents: read
-      actions: read
+      actions: read # Allow Scorecard to audit workflow runs and action settings
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
