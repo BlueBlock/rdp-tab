@@ -123,7 +123,11 @@ pub fn run_gui(options: GuiLaunchOptions) -> Result<(), String> {
     let mut app = RdpTabApp::new(runtime, proxy, options);
     event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("GUI event loop failed: {e}"))
+        .map_err(|e| format!("GUI event loop failed: {e}"))?;
+    if let Some(err) = app.fatal_startup_error.take() {
+        return Err(err);
+    }
+    Ok(())
 }
 
 struct GpuState {
@@ -131,6 +135,7 @@ struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
+    max_texture_dim: u32,
     egui_renderer: EguiWgpuRenderer,
     backend_label: String,
     adapter_name: String,
@@ -141,91 +146,70 @@ impl GpuState {
         let size = window.inner_size();
         let preferred = preferred_backends();
 
-        // Try native OS-preferred GPU backend first (DX12 / Metal / Vulkan), then fall back.
-        let (instance, surface, adapter) = try_create_surface_and_adapter(window, preferred)
-            .or_else(|_| try_create_surface_and_adapter(window, wgpu::Backends::all()))?;
-
-        let info = adapter.get_info();
-        let backend_label = format!("{:?}", info.backend);
-        let adapter_name = info.name.clone();
-
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rdptab_device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        }))
-        .map_err(|e| format!("failed to create wgpu device: {e}"))?;
-
-        let caps = surface.get_capabilities(&adapter);
-        let surface_format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or_else(|| "surface reported zero supported texture formats".to_owned())?;
-
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::Fifo
-        };
-
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: surface_format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode,
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-            color_space: wgpu::SurfaceColorSpace::Srgb,
-        };
-        surface.configure(&device, &surface_config);
-
-        let mut egui_renderer = EguiWgpuRenderer::new(
-            &device,
-            surface_format,
-            egui_wgpu::RendererOptions::default(),
-        );
-        egui_renderer
-            .callback_resources
-            .insert(DesktopGpuResources::new(&device, surface_format));
-
-        let _ = instance;
-        Ok(Self {
-            surface,
-            device,
-            queue,
-            surface_config,
-            egui_renderer,
-            backend_label,
-            adapter_name,
-        })
+        // Try native hardware backend first, then all hardware backends, then software
+        // fallback adapters (e.g. WARP on Windows) so driver quirks never brick startup.
+        let attempts = [
+            (preferred, false),
+            (wgpu::Backends::all(), false),
+            (preferred, true),
+            (wgpu::Backends::all(), true),
+        ];
+        let mut last_err = String::new();
+        for (backends, force_fallback) in attempts {
+            match init_gpu_surface(window, size, backends, force_fallback) {
+                Ok(state) => return Ok(state),
+                Err(err) => {
+                    warn!(?backends, force_fallback, error = %err, "GPU init attempt failed; trying next fallback");
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
     }
 
     fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
-        self.surface_config.width = width;
-        self.surface_config.height = height;
+        let (clamped_w, clamped_h) = clamp_surface_extent(width, height, self.max_texture_dim);
+        self.surface_config.width = clamped_w;
+        self.surface_config.height = clamped_h;
         self.surface.configure(&self.device, &self.surface_config);
     }
 }
 
-fn try_create_surface_and_adapter(
+fn clamp_surface_extent(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let limit = max_dim.max(1);
+    (width.clamp(1, limit), height.clamp(1, limit))
+}
+
+fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    // Prefer standard 8-bit SDR swapchain formats before HDR float/10-bit formats so
+    // Windows 11 HDR monitors never pick `Rgba16Float` with an `Srgb` color space.
+    const PREFERRED: [wgpu::TextureFormat; 4] = [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ];
+    for candidate in PREFERRED {
+        if formats.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    formats
+        .iter()
+        .copied()
+        .find(|f| !f.is_srgb())
+        .or_else(|| formats.first().copied())
+}
+
+fn init_gpu_surface(
     window: &Arc<Window>,
+    size: winit::dpi::PhysicalSize<u32>,
     backends: wgpu::Backends,
-) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), String> {
+    force_fallback: bool,
+) -> Result<GpuState, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -234,23 +218,89 @@ fn try_create_surface_and_adapter(
         .create_surface(Arc::clone(window))
         .map_err(|e| format!("surface creation failed: {e}"))?;
 
+    let power_preference = if force_fallback {
+        wgpu::PowerPreference::LowPower
+    } else {
+        wgpu::PowerPreference::HighPerformance
+    };
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
+        power_preference,
         compatible_surface: Some(&surface),
-        force_fallback_adapter: false,
+        force_fallback_adapter: force_fallback,
         apply_limit_buckets: false,
     }))
-    .or_else(|_| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: true,
-            apply_limit_buckets: false,
-        }))
-    })
-    .map_err(|e| format!("adapter request failed for {backends:?}: {e}"))?;
+    .map_err(|e| {
+        format!("adapter request failed for {backends:?} (fallback={force_fallback}): {e}")
+    })?;
 
-    Ok((instance, surface, adapter))
+    let info = adapter.get_info();
+    let backend_label = format!("{:?}", info.backend);
+    let adapter_name = info.name.clone();
+
+    // Start from `downlevel_defaults()` for broad compatibility, but adopt the adapter's
+    // real texture/surface resolution limits (e.g. 16384px on DX12/Metal/Vulkan) so 4K/8K
+    // and HiDPI displays never hit the 2048px downlevel cap in `Surface::configure`.
+    let required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("rdptab_device"),
+        required_features: wgpu::Features::empty(),
+        required_limits,
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+    }))
+    .map_err(|e| format!("failed to create wgpu device on {adapter_name}: {e}"))?;
+
+    let max_texture_dim = device.limits().max_texture_dimension_2d.max(1);
+    let caps = surface.get_capabilities(&adapter);
+    let surface_format = select_surface_format(&caps.formats)
+        .ok_or_else(|| "surface reported zero supported texture formats".to_owned())?;
+
+    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::Fifo
+    };
+
+    let (width, height) = clamp_surface_extent(size.width, size.height, max_texture_dim);
+    let surface_config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: surface_format,
+        width,
+        height,
+        present_mode,
+        alpha_mode: caps
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+        color_space: wgpu::SurfaceColorSpace::Srgb,
+    };
+    surface.configure(&device, &surface_config);
+
+    let mut egui_renderer = EguiWgpuRenderer::new(
+        &device,
+        surface_format,
+        egui_wgpu::RendererOptions::default(),
+    );
+    egui_renderer
+        .callback_resources
+        .insert(DesktopGpuResources::new(&device, surface_format));
+
+    let _ = instance;
+    Ok(GpuState {
+        surface,
+        device,
+        queue,
+        surface_config,
+        max_texture_dim,
+        egui_renderer,
+        backend_label,
+        adapter_name,
+    })
 }
 
 struct PendingAutoReconnect {
@@ -371,6 +421,7 @@ struct RdpTabApp {
     pointer_state: PointerFocusState,
     unflushed_frame_uploads: u32,
     demo_counter: u32,
+    fatal_startup_error: Option<String>,
 }
 
 impl RdpTabApp {
@@ -432,6 +483,7 @@ impl RdpTabApp {
             options,
             window: None,
             gpu: None,
+            fatal_startup_error: None,
             egui_ctx,
             egui_winit: None,
             system_theme,
@@ -3331,12 +3383,16 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
             .with_title("RDPTab")
             .with_inner_size(LogicalSize::new(1360.0, 820.0))
             .with_window_icon(window_icon);
-        let Ok(window) = event_loop.create_window(attrs) else {
-            tracing::error!("failed to create winit window");
-            event_loop.exit();
-            return;
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                let msg = format!("failed to create native application window: {err}");
+                tracing::error!("{msg}");
+                self.fatal_startup_error = Some(msg);
+                event_loop.exit();
+                return;
+            }
         };
-        let window = Arc::new(window);
 
         if let Ok(handle) = window.window_handle()
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
@@ -3347,7 +3403,9 @@ impl ApplicationHandler<UiWake> for RdpTabApp {
         let gpu = match GpuState::new(&window) {
             Ok(g) => g,
             Err(err) => {
-                tracing::error!("GPU initialization failed: {err}");
+                let msg = format!("GPU initialization failed: {err}");
+                tracing::error!("{msg}");
+                self.fatal_startup_error = Some(msg);
                 event_loop.exit();
                 return;
             }
@@ -3598,5 +3656,46 @@ mod tests {
         coalescer.begin_drain();
         assert!(coalescer.request_wake());
         assert!(!coalescer.request_wake());
+    }
+
+    #[test]
+    fn surface_extent_clamps_to_device_limit_and_allows_4k_when_supported() {
+        // Real DX12/Metal/Vulkan adapters report >= 8192/16384px max 2D texture dimensions.
+        let limits = wgpu::Limits::downlevel_defaults().using_resolution(wgpu::Limits::default());
+        assert!(limits.max_texture_dimension_2d >= 8192);
+        assert_eq!(
+            clamp_surface_extent(2858, 1489, limits.max_texture_dimension_2d),
+            (2858, 1489)
+        );
+        assert_eq!(
+            clamp_surface_extent(3840, 2160, limits.max_texture_dimension_2d),
+            (3840, 2160)
+        );
+        // On a constrained 2048px fallback device, clamping prevents `Surface::configure` panics.
+        assert_eq!(clamp_surface_extent(2858, 1489, 2048), (2048, 1489));
+        assert_eq!(clamp_surface_extent(0, 0, 2048), (1, 1));
+    }
+
+    #[test]
+    fn surface_format_prefers_8bit_sdr_over_hdr_float() {
+        let hdr_first = [
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Bgra8Unorm,
+        ];
+        assert_eq!(
+            select_surface_format(&hdr_first),
+            Some(wgpu::TextureFormat::Bgra8Unorm)
+        );
+        let srgb_only = [
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        ];
+        assert_eq!(
+            select_surface_format(&srgb_only),
+            Some(wgpu::TextureFormat::Bgra8UnormSrgb)
+        );
+        assert_eq!(select_surface_format(&[]), None);
     }
 }

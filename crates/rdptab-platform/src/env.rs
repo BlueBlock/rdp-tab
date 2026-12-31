@@ -50,6 +50,63 @@ pub fn hosts_library_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("hosts.toml"))
 }
 
+/// Returns the per-user crash/startup error log path (`last-error.log`).
+pub fn error_log_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|base| PathBuf::from(base).join("RDPTab").join("last-error.log"))
+            .or_else(|| config_dir().map(|dir| dir.join("last-error.log")))
+    }
+    #[cfg(not(windows))]
+    {
+        config_dir().map(|dir| dir.join("last-error.log"))
+    }
+}
+
+/// Persists a fatal startup/panic diagnostic to [`error_log_path`] (best-effort; never panics).
+pub fn write_error_log(summary: &str) -> Option<PathBuf> {
+    let path = error_log_path()?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, summary);
+    Some(path)
+}
+
+/// Displays a native OS error dialog on Windows when launched interactively from Explorer
+/// (skipped when stderr is redirected to a pipe/file so automated scripts and CLI invocations
+/// never block on a modal dialog).
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+        use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::HSTRING;
+
+        let stderr_redirected = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_ok_and(|h| {
+            !h.is_invalid()
+                && h != INVALID_HANDLE_VALUE
+                && matches!(unsafe { GetFileType(h) }, FILE_TYPE_PIPE | FILE_TYPE_DISK)
+        });
+        if stderr_redirected {
+            return;
+        }
+
+        let wide_title = HSTRING::from(title);
+        let wide_msg = HSTRING::from(message);
+        // SAFETY: Null-terminated UTF-16 HSTRING pointers passed to standard Win32 `MessageBoxW`.
+        let _ = unsafe { MessageBoxW(None, &wide_msg, &wide_title, MB_OK | MB_ICONERROR) };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, message);
+    }
+}
+
 /// Returns a safe client machine name for RDP Client Core Data (`clientName`, max 15 chars).
 pub fn local_computer_name() -> String {
     let raw = std::env::var("COMPUTERNAME")

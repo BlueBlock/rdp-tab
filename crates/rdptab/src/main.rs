@@ -28,6 +28,7 @@ use rdptab_gpu::{GpuProbeResult, probe_gpu};
 use rdptab_platform::{
     HyperVVmInfo, PlatformCapabilities, attach_parent_console, check_for_updates,
     discover_hyperv_vms, hosts_library_path, install_update, normalize_hyperv_host, probe_platform,
+    show_fatal_error_dialog, write_error_log,
 };
 use serde::Serialize;
 
@@ -141,13 +142,45 @@ fn main() -> ExitCode {
 }
 
 fn launch_or_exit(opts: GuiLaunchOptions) -> ExitCode {
+    install_gui_panic_hook();
     match run_gui(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            report_fatal_gui_error("RDPTab failed to start", &err);
             ExitCode::from(2)
         }
     }
+}
+
+fn install_gui_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unexpected panic");
+        let loc = info.location().map_or_else(
+            || "unknown location".to_owned(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
+        let detail = format!(
+            "RDPTab v{} panicked at {loc}:\n{msg}",
+            env!("CARGO_PKG_VERSION")
+        );
+        report_fatal_gui_error("RDPTab encountered an unexpected error", &detail);
+    }));
+}
+
+fn report_fatal_gui_error(title: &str, detail: &str) {
+    eprintln!("error: {detail}");
+    let log_note = write_error_log(&format!("{title}\n\n{detail}\n"))
+        .map_or_else(String::new, |p| {
+            format!("\n\nDiagnostic log written to:\n{}", p.display())
+        });
+    show_fatal_error_dialog(title, &format!("{detail}{log_note}"));
 }
 
 fn run_doctor(as_json: bool) -> ExitCode {
