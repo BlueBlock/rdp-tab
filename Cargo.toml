@@ -53,7 +53,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wgpu = "30.0"
+wgpu = "31.0"
 windows = "0.101"
 winit = "0.30"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
